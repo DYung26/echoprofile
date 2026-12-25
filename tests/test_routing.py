@@ -21,12 +21,13 @@ class RoutingTests(unittest.TestCase):
             default_url="about:blank",
         )
 
-    def test_default_priority_is_arch_then_laptop_then_vps(self) -> None:
+    def test_default_priority_is_arch_then_omarchy_then_laptop_then_vps(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(
                 candidate_urls(self.config),
                 [
                     DEVICE_URLS["arch"],
+                    DEVICE_URLS["omarchy"],
                     DEVICE_URLS["laptop"],
                     DEVICE_URLS["vps"],
                 ],
