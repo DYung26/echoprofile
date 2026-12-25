@@ -1,0 +1,197 @@
+from __future__ import annotations
+
+import base64
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+
+from echoprofile.config import Config
+from echoprofile.extension_client import (
+    ExtensionClient,
+    ExtensionClientError,
+    extract_assistant_messages,
+    extract_links_from_html,
+    is_local_base_url,
+    load_site_selectors,
+)
+from echoprofile.routing import resolve_mcp_http_url
+
+
+class ExtensionClientTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = Config(
+            profile_dir=Path(tempfile.gettempdir()) / "profile",
+            host="127.0.0.1",
+            port=8756,
+            default_url="about:blank",
+            extension_token="test-token",
+        )
+
+    def test_resolve_mcp_http_url(self) -> None:
+        self.assertEqual(
+            resolve_mcp_http_url("http://100.76.52.7:8756"),
+            "http://100.76.52.7:8757/mcp",
+        )
+        self.assertEqual(
+            resolve_mcp_http_url("http://100.76.52.7:8756", mcp_port=9999),
+            "http://100.76.52.7:9999/mcp",
+        )
+
+    def test_is_local_base_url(self) -> None:
+        self.assertTrue(is_local_base_url("http://127.0.0.1:8756", self.config))
+        self.assertTrue(is_local_base_url("http://localhost:8756", self.config))
+        self.assertFalse(is_local_base_url("http://100.76.52.7:8756", self.config))
+
+    def test_local_call_uses_direct_extension_action_api(self) -> None:
+        client = ExtensionClient(self.config, device="http://127.0.0.1:8756")
+        with patch.object(client, "_call_local_action", return_value=[{"id": 1}]) as local_call, patch.object(
+            client, "_call_remote_mcp"
+        ) as remote_call:
+            result = client.call("tabs_list")
+        self.assertEqual(result, [{"id": 1}])
+        local_call.assert_called_once_with("tabs.list", {})
+        remote_call.assert_not_called()
+
+    def test_remote_call_uses_mcp_http_bridge(self) -> None:
+        client = ExtensionClient(self.config, device="arch")
+        rpc_payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps([{"id": 42, "url": "https://chatgpt.com/"}])}],
+                "isError": False,
+            },
+        }
+        fake_response = httpx.Response(200, json=rpc_payload)
+        with patch("httpx.Client.post", return_value=fake_response) as post:
+            result = client.call("tabs_list")
+        self.assertEqual(result, [{"id": 42, "url": "https://chatgpt.com/"}])
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args[0], "http://100.76.52.7:8757/mcp")
+
+    def test_remote_call_handles_sse_response(self) -> None:
+        client = ExtensionClient(self.config, device="arch")
+        rpc_payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps({"title": "ChatGPT", "url": "https://chatgpt.com/"})}],
+                "isError": False,
+            },
+        }
+        sse_body = f"event: message\ndata: {json.dumps(rpc_payload)}\n\n"
+        fake_response = httpx.Response(200, text=sse_body, headers={"content-type": "text/event-stream"})
+        with patch("httpx.Client.post", return_value=fake_response):
+            result = client.call("page_title", {"tab_id": 42})
+        self.assertEqual(result, {"title": "ChatGPT", "url": "https://chatgpt.com/"})
+
+    def test_remote_call_raises_on_is_error(self) -> None:
+        client = ExtensionClient(self.config, device="arch")
+        rpc_payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"content": [{"type": "text", "text": "Element not found"}], "isError": True},
+        }
+        with patch("httpx.Client.post", return_value=httpx.Response(200, json=rpc_payload)):
+            with self.assertRaises(ExtensionClientError):
+                client.call("page_click", {"selector": "#missing"})
+
+    def test_screenshot_bytes_decodes_image(self) -> None:
+        client = ExtensionClient(self.config, device="arch")
+        encoded = base64.b64encode(b"png-bytes").decode("ascii")
+        with patch.object(client, "call", return_value={"dataUrl": f"data:image/png;base64,{encoded}"}):
+            raw, mime = client.screenshot_bytes(tab_id=1)
+        self.assertEqual(raw, b"png-bytes")
+        self.assertEqual(mime, "image/png")
+
+    def test_extract_links_from_html_filters_and_deduplicates(self) -> None:
+        html = (
+            '<a href="/g/g-p-111/project">Alpha <span>Proj</span></a>'
+            '<a href="/g/g-p-111/project">Alpha Proj</a>'
+            '<a href="/c/abc">Normal chat</a>'
+            '<a href="/g/g-p-222/project">Beta</a>'
+        )
+        links = extract_links_from_html(html, pattern=r"/g/g-p-")
+        self.assertEqual(
+            links,
+            [
+                {"href": "/g/g-p-111/project", "text": "Alpha Proj"},
+                {"href": "/g/g-p-222/project", "text": "Beta"},
+            ],
+        )
+
+    def test_extract_assistant_messages(self) -> None:
+        html = (
+            '<div data-message-author-role="user"><p>Hi</p></div>'
+            '<div data-message-author-role="assistant"><p>First reply</p></div>'
+            '<div data-message-author-role="assistant"><p>Second reply</p><p>Line 2</p></div>'
+        )
+        self.assertEqual(extract_assistant_messages(html), ["First reply", "Second reply\nLine 2"])
+
+    def test_load_site_selectors_reads_playbook_when_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pb_path = Path(tmpdir) / "browser-playbooks.json"
+            pb_path.write_text(
+                json.dumps(
+                    {
+                        "playbooks": [
+                            {
+                                "site": "chatgpt",
+                                "action": "send_prompt",
+                                "selectors": {"composer": ["#custom-composer"], "send_button": ["#custom-send"]},
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            selectors = load_site_selectors("chatgpt", playbooks_path=pb_path)
+            self.assertEqual(selectors["composer"], ["#custom-composer"])
+            self.assertEqual(selectors["send"], ["#custom-send"])
+
+    def test_send_prompt_uses_fast_query_when_supported(self) -> None:
+        client = ExtensionClient(self.config, device="arch")
+        responses = [
+            {"count": 0, "items": []},  # before_q
+            {"filled": "#prompt-textarea"},  # page_fill
+            {"clicked": "button[data-testid='send-button']"},  # page_click
+            {"count": 1, "items": [{"tag": "button"}]},  # wait stop present
+            {"count": 0, "items": []},  # wait stop gone
+            {"count": 1, "items": [{"tag": "div", "text": "Fast reply from ChatGPT!"}]},  # after_q
+            {"title": "Test Chat", "url": "https://chatgpt.com/c/fast-123"},  # page_title
+        ]
+        with patch.object(client, "call", side_effect=responses), patch("time.sleep"):
+            result = client.send_prompt("Say hello", tab_id=10, wait=True, interval=0.01)
+        self.assertTrue(result["completed"])
+        self.assertEqual(result["reply"], "Fast reply from ChatGPT!")
+        self.assertEqual(result["url"], "https://chatgpt.com/c/fast-123")
+        self.assertEqual(result["composer"], "#prompt-textarea")
+
+    def test_send_prompt_falls_back_to_html_when_query_unsupported(self) -> None:
+        client = ExtensionClient(self.config, device="arch")
+        responses = [
+            ExtensionClientError("Unsupported EchoProfile extension action: page.query"),  # before_q
+            '<div id="prompt-textarea"></div>',  # before_html
+            {"filled": "#prompt-textarea"},  # page_fill
+            {"clicked": "button[data-testid='send-button']"},  # page_click
+            ExtensionClientError("Unsupported EchoProfile extension action: page.query"),  # wait stop present query
+            '<button data-testid="stop-button"></button>',  # wait stop present html
+            ExtensionClientError("Unsupported EchoProfile extension action: page.query"),  # wait stop gone query
+            '<div data-message-author-role="assistant"><p>Hello from ChatGPT!</p></div>',  # wait stop gone html
+            ExtensionClientError("Unsupported EchoProfile extension action: page.query"),  # after_q
+            '<div data-message-author-role="assistant"><p>Hello from ChatGPT!</p></div>',  # after_html
+            {"title": "Test Chat", "url": "https://chatgpt.com/c/123"},  # page_title
+        ]
+        with patch.object(client, "call", side_effect=responses), patch("time.sleep"):
+            result = client.send_prompt("Say hello", tab_id=10, wait=True, interval=0.01)
+        self.assertTrue(result["completed"])
+        self.assertEqual(result["reply"], "Hello from ChatGPT!")
+        self.assertEqual(result["url"], "https://chatgpt.com/c/123")
+
+
+if __name__ == "__main__":
+    unittest.main()
