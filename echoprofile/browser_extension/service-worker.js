@@ -74,8 +74,12 @@ async function activeTab() {
 }
 
 async function inPage(tabId, fn, args = []) {
-  const [result] = await chrome.scripting.executeScript({ target: { tabId }, func: fn, args });
-  return result?.result;
+  const [entry] = await chrome.scripting.executeScript({ target: { tabId }, func: fn, args });
+  const value = entry?.result;
+  if (value && typeof value === "object" && "__echoprofileError" in value) {
+    throw new Error(String(value.__echoprofileError || "In-page script failed"));
+  }
+  return value;
 }
 
 async function execute(action, payload) {
@@ -124,45 +128,56 @@ async function execute(action, payload) {
     case "page.click": {
       const tab = payload.tabId ? await chrome.tabs.get(Number(payload.tabId)) : await activeTab();
       return await inPage(tab.id, ({ selector, text }) => {
-        let element = null;
-        if (text) {
-          const needle = String(text).trim().toLowerCase();
-          const candidates = Array.from(document.querySelectorAll(selector));
-          element = candidates.find(el => (el.innerText || el.textContent || "").trim().toLowerCase() === needle)
-            || candidates.find(el => (el.innerText || el.textContent || "").trim().toLowerCase().includes(needle));
-          if (!element) throw new Error(`Element not found: ${selector} matching text ${JSON.stringify(text)}`);
-        } else {
-          element = document.querySelector(selector);
-          if (!element) throw new Error(`Element not found: ${selector}`);
+        try {
+          let element = null;
+          if (text) {
+            const needle = String(text).trim().toLowerCase();
+            const candidates = Array.from(document.querySelectorAll(selector));
+            element = candidates.find(el => (el.innerText || el.textContent || "").trim().toLowerCase() === needle)
+              || candidates.find(el => (el.innerText || el.textContent || "").trim().toLowerCase().includes(needle));
+            if (!element) return { __echoprofileError: `Element not found: ${selector} matching text ${JSON.stringify(text)}` };
+          } else {
+            element = document.querySelector(selector);
+            if (!element) return { __echoprofileError: `Element not found: ${selector}` };
+          }
+          if (element.disabled || element.getAttribute("aria-disabled") === "true") {
+            return { __echoprofileError: `Element is disabled: ${selector}` };
+          }
+          element.click();
+          return { clicked: selector, ...(text ? { text } : {}) };
+        } catch (err) {
+          return { __echoprofileError: String(err?.message || err) };
         }
-        element.click();
-        return { clicked: selector, ...(text ? { text } : {}) };
       }, [{ selector: payload.selector, text: payload.text || "" }]);
     }
     case "page.query": {
       const tab = payload.tabId ? await chrome.tabs.get(Number(payload.tabId)) : await activeTab();
       return await inPage(tab.id, ({ selector, attrs, limit, includeText }) => {
-        const nodes = Array.from(document.querySelectorAll(selector));
-        const capped = typeof limit === "number" && limit > 0 ? nodes.slice(0, limit) : nodes;
-        const attrNames = Array.isArray(attrs) ? attrs : [];
-        return {
-          count: nodes.length,
-          items: capped.map(el => {
-            const item = { tag: el.tagName.toLowerCase() };
-            if (includeText !== false) {
-              item.text = (el.innerText || el.textContent || "").trim();
-            }
-            if (attrNames.length > 0) {
-              const out = {};
-              for (const name of attrNames) {
-                const val = el.getAttribute(name);
-                if (val !== null) out[name] = val;
+        try {
+          const nodes = Array.from(document.querySelectorAll(selector));
+          const capped = typeof limit === "number" && limit > 0 ? nodes.slice(0, limit) : nodes;
+          const attrNames = Array.isArray(attrs) ? attrs : [];
+          return {
+            count: nodes.length,
+            items: capped.map(el => {
+              const item = { tag: el.tagName.toLowerCase() };
+              if (includeText !== false) {
+                item.text = (el.innerText || el.textContent || "").trim();
               }
-              item.attrs = out;
-            }
-            return item;
-          }),
-        };
+              if (attrNames.length > 0) {
+                const out = {};
+                for (const name of attrNames) {
+                  const val = el.getAttribute(name);
+                  if (val !== null) out[name] = val;
+                }
+                item.attrs = out;
+              }
+              return item;
+            }),
+          };
+        } catch (err) {
+          return { __echoprofileError: String(err?.message || err) };
+        }
       }, [{
         selector: payload.selector,
         attrs: payload.attrs || [],
@@ -173,31 +188,35 @@ async function execute(action, payload) {
     case "page.fill": {
       const tab = payload.tabId ? await chrome.tabs.get(Number(payload.tabId)) : await activeTab();
       return await inPage(tab.id, ({ selector, value }) => {
-        const element = document.querySelector(selector);
-        if (!element) throw new Error(`Element not found: ${selector}`);
-        element.focus();
-        if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
-          const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), "value")?.set;
-          setter?.call(element, value);
-          element.dispatchEvent(new Event("input", { bubbles: true }));
-          element.dispatchEvent(new Event("change", { bubbles: true }));
-        } else if (element.isContentEditable) {
-          // ProseMirror (ChatGPT, Claude) intercepts native selection + execCommand('insertText')
-          // cleanly, whereas direct textContent mutation is often ignored by the editor state.
-          const selection = window.getSelection();
-          if (selection) {
-            const range = document.createRange();
-            range.selectNodeContents(element);
-            selection.removeAllRanges();
-            selection.addRange(range);
-          }
-          const inserted = typeof document.execCommand === "function" && document.execCommand("insertText", false, value);
-          if (!inserted) {
-            element.textContent = value;
-            element.dispatchEvent(new InputEvent("input", { bubbles: true, data: value, inputType: "insertText" }));
-          }
-        } else throw new Error("Target is not an editable field");
-        return { filled: selector };
+        try {
+          const element = document.querySelector(selector);
+          if (!element) return { __echoprofileError: `Element not found: ${selector}` };
+          element.focus();
+          if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+            const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), "value")?.set;
+            setter?.call(element, value);
+            element.dispatchEvent(new Event("input", { bubbles: true }));
+            element.dispatchEvent(new Event("change", { bubbles: true }));
+          } else if (element.isContentEditable) {
+            // ProseMirror (ChatGPT, Claude) intercepts native selection + execCommand('insertText')
+            // cleanly, whereas direct textContent mutation is often ignored by the editor state.
+            const selection = window.getSelection();
+            if (selection) {
+              const range = document.createRange();
+              range.selectNodeContents(element);
+              selection.removeAllRanges();
+              selection.addRange(range);
+            }
+            const inserted = typeof document.execCommand === "function" && document.execCommand("insertText", false, value);
+            if (!inserted) {
+              element.textContent = value;
+              element.dispatchEvent(new InputEvent("input", { bubbles: true, data: value, inputType: "insertText" }));
+            }
+          } else return { __echoprofileError: "Target is not an editable field" };
+          return { filled: selector };
+        } catch (err) {
+          return { __echoprofileError: String(err?.message || err) };
+        }
       }, [{ selector: payload.selector, value: String(payload.value ?? "") }]);
     }
     case "page.press": {

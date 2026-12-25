@@ -23,10 +23,11 @@ _PLAYBOOKS_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"
 _DEFAULT_SITE_SELECTORS: dict[str, dict[str, Any]] = {
     "chatgpt": {
         "composer": [
-            "#prompt-textarea",
-            "div[contenteditable='true'][id='prompt-textarea']",
-            "textarea[data-id='root']",
+            "div[data-composer-markdown][contenteditable='true']",
+            "div.ProseMirror[contenteditable='true']",
             "div[role='textbox'][contenteditable='true']",
+            "#prompt-textarea",
+            "textarea[data-id='root']",
         ],
         "send": [
             "button[data-testid='send-button']",
@@ -34,7 +35,7 @@ _DEFAULT_SITE_SELECTORS: dict[str, dict[str, Any]] = {
             "button[aria-label='Send']",
         ],
         "stop_pattern": r'data-testid="stop-button"|aria-label="Stop streaming"',
-        "composer_pattern": r'id="prompt-textarea"|data-id="root"|role="textbox"',
+        "composer_pattern": r'data-composer-markdown|ProseMirror|role="textbox"|id="prompt-textarea"',
     },
     "claude": {
         "composer": [
@@ -99,7 +100,7 @@ class _AssistantMessageExtractor(HTMLParser):
                 self._parts.append("\n")
             return
         attr_map = dict(attrs)
-        if attr_map.get("data-message-author-role") == "assistant":
+        if attr_map.get("data-message-author-role") == "assistant" or "data-dil-response" in attr_map:
             self._depth = 1
             self._parts = []
 
@@ -139,6 +140,29 @@ def extract_assistant_messages(html: str) -> list[str]:
     parser = _AssistantMessageExtractor()
     parser.feed(html)
     return parser.messages
+
+
+def extract_chatgpt_replies_from_text(text: str) -> list[str]:
+    """Extract assistant reply blocks from ChatGPT's compact innerText (`ChatGPT said:`)."""
+    if not text or "ChatGPT said:" not in text:
+        return []
+    parts = text.split("ChatGPT said:")[1:]
+    replies: list[str] = []
+    stop_markers = (
+        "\nYou said:",
+        "\nChatGPT can make mistakes.",
+        "\nLatest response",
+    )
+    for part in parts:
+        chunk = part
+        for marker in stop_markers:
+            idx = chunk.find(marker)
+            if idx != -1:
+                chunk = chunk[:idx]
+        cleaned = chunk.strip()
+        if cleaned:
+            replies.append(cleaned)
+    return replies
 
 
 def load_site_selectors(site: str, playbooks_path: Path | None = None) -> dict[str, Any]:
@@ -424,13 +448,11 @@ class ExtensionClient:
         site_cfg = load_site_selectors(site)
         composers = composer_selectors or site_cfg["composer"]
         sends = send_selectors or site_cfg["send"]
-        stop_re = stop_pattern or site_cfg["stop_pattern"]
-        composer_re = site_cfg.get("composer_pattern", r'id="prompt-textarea"|contenteditable="true"')
+        assistant_selector = "[data-dil-response], [data-message-author-role='assistant']"
         stop_selector = (
             "button[data-testid='stop-button'], button[aria-label='Stop streaming'], "
             "button[aria-label='Stop response'], button[aria-label='Stop Response']"
         )
-        composer_css = ", ".join(composers)
 
         target_tab_id = tab_id
         if url:
@@ -441,32 +463,33 @@ class ExtensionClient:
                 nav = self.call("navigate", {"url": url, "tab_id": target_tab_id})
                 if isinstance(nav, dict) and nav.get("tabId") is not None:
                     target_tab_id = nav["tabId"]
-            self.wait_for_selector(
-                composer_css,
-                present=True,
-                tab_id=target_tab_id,
-                timeout=30.0,
-                interval=0.5,
-                fallback_html_pattern=composer_re,
-            )
 
-        before_q = self._try_query("[data-message-author-role='assistant']", limit=200, include_text=False, tab_id=target_tab_id)
-        if before_q is not None:
+        # Fast-path capability probe: use in-page page.query if supported, else lightweight page_text.
+        before_q = self._try_query(assistant_selector, limit=200, include_text=False, tab_id=target_tab_id)
+        supports_query = before_q is not None
+        if supports_query:
             before_count = int(before_q.get("count", 0))
         else:
-            before_html = self.call("page_html", {"tab_id": target_tab_id})
-            before_messages = extract_assistant_messages(before_html) if isinstance(before_html, str) else []
-            before_count = len(before_messages)
+            before_text = self.call("page_text", {"tab_id": target_tab_id})
+            before_count = len(extract_chatgpt_replies_from_text(before_text if isinstance(before_text, str) else ""))
 
+        # Retry filling composer briefly after navigation instead of fetching full page_html.
         matched_composer: str | None = None
         last_err: Exception | None = None
-        for selector in composers:
-            try:
-                self.call("page_fill", {"selector": selector, "value": prompt, "tab_id": target_tab_id})
-                matched_composer = selector
+        fill_deadline = time.monotonic() + (25.0 if url else 5.0)
+        while matched_composer is None:
+            for selector in composers:
+                try:
+                    filled = self.call("page_fill", {"selector": selector, "value": prompt, "tab_id": target_tab_id})
+                    if isinstance(filled, dict) and filled.get("filled"):
+                        matched_composer = selector
+                        break
+                    last_err = ExtensionClientError(f"page_fill returned empty result for {selector!r}")
+                except ExtensionClientError as error:
+                    last_err = error
+            if matched_composer is not None or time.monotonic() >= fill_deadline:
                 break
-            except ExtensionClientError as error:
-                last_err = error
+            time.sleep(0.8)
         if matched_composer is None:
             raise ExtensionClientError(f"Could not fill composer using selectors {composers}: {last_err}")
 
@@ -476,9 +499,10 @@ class ExtensionClient:
         sent_via: str | None = None
         for selector in sends:
             try:
-                self.call("page_click", {"selector": selector, "tab_id": target_tab_id})
-                sent_via = f"click:{selector}"
-                break
+                clicked = self.call("page_click", {"selector": selector, "tab_id": target_tab_id})
+                if isinstance(clicked, dict) and clicked.get("clicked"):
+                    sent_via = f"click:{selector}"
+                    break
             except ExtensionClientError:
                 continue
         if sent_via is None:
@@ -488,45 +512,43 @@ class ExtensionClient:
         completed = not wait
         reply = ""
         if wait:
-            # Wait briefly for streaming indicator to appear (up to 15s), then wait for it to finish.
-            saw_stop = self.wait_for_selector(
-                stop_selector,
-                present=True,
-                tab_id=target_tab_id,
-                timeout=15.0,
-                interval=0.5,
-                fallback_html_pattern=stop_re,
-            )
-            if saw_stop:
-                completed = self.wait_for_selector(
-                    stop_selector,
-                    present=False,
-                    tab_id=target_tab_id,
-                    timeout=timeout,
-                    interval=interval,
-                    fallback_html_pattern=stop_re,
-                )
-            # Small settle pause for final DOM commit.
-            time.sleep(0.5)
-            after_q = self._try_query("[data-message-author-role='assistant']", limit=200, include_text=True, tab_id=target_tab_id)
-            if after_q is not None:
-                items = [str(it.get("text") or "").strip() for it in after_q.get("items", []) if str(it.get("text") or "").strip()]
-                if len(items) > before_count:
-                    reply = items[-1]
-                    completed = True
-                elif saw_stop and items:
-                    reply = items[-1]
-            else:
-                after_html = self.call("page_html", {"tab_id": target_tab_id})
-                if isinstance(after_html, str):
-                    after_messages = extract_assistant_messages(after_html)
-                    if len(after_messages) > before_count:
-                        reply = after_messages[-1]
-                        completed = True
-                    elif saw_stop and after_messages:
-                        reply = after_messages[-1]
-            if not reply and not saw_stop:
-                completed = False
+            deadline = time.monotonic() + timeout
+            last_candidate = ""
+            stable_ticks = 0
+            while time.monotonic() < deadline:
+                time.sleep(interval)
+                if supports_query:
+                    stop_q = self._try_query(stop_selector, limit=1, include_text=False, tab_id=target_tab_id)
+                    streaming = bool(stop_q and int(stop_q.get("count", 0)) > 0)
+                    after_q = self._try_query(assistant_selector, limit=200, include_text=True, tab_id=target_tab_id)
+                    items = [
+                        str(it.get("text") or "").strip()
+                        for it in (after_q.get("items", []) if after_q else [])
+                        if str(it.get("text") or "").strip()
+                    ]
+                    if len(items) > before_count:
+                        candidate = items[-1]
+                        if not streaming and candidate == last_candidate:
+                            reply = candidate
+                            completed = True
+                            break
+                        last_candidate = candidate
+                else:
+                    text = self.call("page_text", {"tab_id": target_tab_id})
+                    replies = extract_chatgpt_replies_from_text(text if isinstance(text, str) else "")
+                    if len(replies) > before_count:
+                        candidate = replies[-1]
+                        if candidate == last_candidate:
+                            stable_ticks += 1
+                            if stable_ticks >= 1:
+                                reply = candidate
+                                completed = True
+                                break
+                        else:
+                            last_candidate = candidate
+                            stable_ticks = 0
+            if not reply and last_candidate:
+                reply = last_candidate
 
         meta = self.call("page_title", {"tab_id": target_tab_id})
         return {
