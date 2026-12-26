@@ -84,8 +84,13 @@ class _LinkExtractor(HTMLParser):
             self._text_parts = []
 
 
+_HTML_VOID_ELEMENTS = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+)
+
+
 class _AssistantMessageExtractor(HTMLParser):
-    """Extract text content of elements with data-message-author-role='assistant'."""
+    """Extract text content of assistant reply elements (ChatGPT & Claude)."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -94,9 +99,11 @@ class _AssistantMessageExtractor(HTMLParser):
         self._parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_lower = tag.lower()
         if self._depth > 0:
-            self._depth += 1
-            if tag.lower() in {"p", "br", "li", "div", "pre", "h1", "h2", "h3", "h4"}:
+            if tag_lower not in _HTML_VOID_ELEMENTS:
+                self._depth += 1
+            if tag_lower in {"p", "br", "li", "div", "pre", "h1", "h2", "h3", "h4"}:
                 self._parts.append("\n")
             return
         attr_map = dict(attrs)
@@ -109,6 +116,10 @@ class _AssistantMessageExtractor(HTMLParser):
         ):
             self._depth = 1
             self._parts = []
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._depth > 0 and tag.lower() == "br":
+            self._parts.append("\n")
 
     def handle_data(self, data: str) -> None:
         if self._depth > 0:
@@ -459,7 +470,11 @@ class ExtensionClient:
         composers = composer_selectors or site_cfg["composer"]
         sends = send_selectors or site_cfg["send"]
         stop_re = re.compile(stop_pattern or site_cfg["stop_pattern"])
-        assistant_selector = "[data-dil-response], [data-message-author-role='assistant']"
+        assistant_selector = (
+            ".font-claude-response, .font-claude-message, [data-message-author-role='assistant']"
+            if site_key == "claude"
+            else "[data-dil-response], [data-message-author-role='assistant']"
+        )
         stop_selector = (
             "button[data-testid='stop-button'], button[aria-label='Stop streaming'], "
             "button[aria-label='Stop response'], button[aria-label='Stop Response']"

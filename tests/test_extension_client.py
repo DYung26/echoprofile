@@ -129,9 +129,9 @@ class ExtensionClientTests(unittest.TestCase):
         html = (
             '<div data-message-author-role="user"><p>Hi</p></div>'
             '<div data-message-author-role="assistant"><p>First reply</p></div>'
-            '<div data-message-author-role="assistant"><p>Second reply</p><p>Line 2</p></div>'
+            '<div class="font-claude-response"><p>Line one<br>Line two</p><img src="x"></div>'
         )
-        self.assertEqual(extract_assistant_messages(html), ["First reply", "Second reply\nLine 2"])
+        self.assertEqual(extract_assistant_messages(html), ["First reply", "Line one\nLine two"])
 
     def test_load_site_selectors_reads_playbook_when_present(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
