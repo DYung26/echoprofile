@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -9,6 +10,7 @@ import sys
 import httpx
 
 from echoprofile.config import EXTENSION_TOKEN_FILE, MAESTRO_PROFILE_DIR, load_config
+from echoprofile.extension_client import ExtensionClient, ExtensionClientError
 from echoprofile.routing import DEVICE_URLS, device_status, resolve_base_url, save_device, selected_device
 
 
@@ -242,11 +244,210 @@ def cmd_setup_browser(args: argparse.Namespace) -> None:
     print(f"{browser} is installed and paired with Playwright {version('playwright')}." )
 
 
+def _print_json(data: object) -> None:
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def _read_text_arg(value: str | None, *, use_stdin: bool, label: str) -> str:
+    if use_stdin or value == "-":
+        return sys.stdin.read()
+    if value is None:
+        print(f"Missing {label}. Provide it as an argument or pass --stdin.")
+        sys.exit(2)
+    return value
+
+
+def cmd_ext(args: argparse.Namespace) -> None:
+    config = load_config()
+    try:
+        client = ExtensionClient(
+            config,
+            device=getattr(args, "device", None),
+            mcp_port=getattr(args, "mcp_port", None),
+            timeout=getattr(args, "http_timeout", 45.0),
+        )
+        action = args.ext_action
+        as_json = getattr(args, "json", False)
+
+        if action == "status":
+            result = client.status()
+            if as_json:
+                _print_json(result)
+            else:
+                connected = result.get("connected") if isinstance(result, dict) else False
+                print("connected" if connected else "disconnected")
+            return
+
+        if action == "tabs":
+            tabs = client.call("tabs_list")
+            if as_json:
+                _print_json(tabs)
+            else:
+                for tab in tabs or []:
+                    marker = "*" if tab.get("active") else " "
+                    print(f"{marker} {tab.get('id')}  {tab.get('title') or ''}  {tab.get('url') or ''}")
+            return
+
+        if action == "active-tab":
+            tab = client.call("active_tab")
+            if as_json:
+                _print_json(tab)
+            else:
+                print(f"{tab.get('id')}  {tab.get('title') or ''}  {tab.get('url') or ''}")
+            return
+
+        if action == "new-tab":
+            result = client.call("new_tab", {"url": args.url, "active": not args.background})
+            _print_json(result) if as_json else print(f"{result.get('id')}  {result.get('url') or ''}")
+            return
+
+        if action == "close-tab":
+            result = client.call("close_tab", {"tab_id": args.tab_id})
+            _print_json(result) if as_json else print(f"Closed tab {result.get('closed', args.tab_id)}")
+            return
+
+        if action == "activate-tab":
+            result = client.call("activate_tab", {"tab_id": args.tab_id})
+            _print_json(result) if as_json else print(f"Activated tab {result.get('active', args.tab_id)}")
+            return
+
+        if action == "navigate":
+            result = client.call("navigate", {"url": args.url, "tab_id": args.tab_id})
+            _print_json(result) if as_json else print(f"{result.get('tabId')}  {result.get('url')}")
+            return
+
+        if action == "title":
+            result = client.call("page_title", {"tab_id": args.tab_id})
+            if as_json:
+                _print_json(result)
+            else:
+                print(f"{result.get('title') or ''}\n{result.get('url') or ''}")
+            return
+
+        if action == "text":
+            result = client.call("page_text", {"tab_id": args.tab_id})
+            _print_json({"text": result}) if as_json else print(result if isinstance(result, str) else "")
+            return
+
+        if action == "html":
+            result = client.call("page_html", {"tab_id": args.tab_id})
+            _print_json({"html": result}) if as_json else print(result if isinstance(result, str) else "")
+            return
+
+        if action == "click":
+            result = client.call("page_click", {"selector": args.selector, "text": args.text, "tab_id": args.tab_id})
+            _print_json(result) if as_json else print(f"Clicked {args.selector}" + (f" ({args.text})" if args.text else ""))
+            return
+
+        if action == "query":
+            result = client.query(
+                args.selector,
+                attrs=args.attr or [],
+                limit=args.limit,
+                include_text=not args.no_text,
+                tab_id=args.tab_id,
+            )
+            if as_json:
+                _print_json(result)
+            else:
+                print(f"Matched {result.get('count', 0)} element(s):")
+                for item in result.get("items", []):
+                    attrs_str = " ".join(f"{k}={v}" for k, v in (item.get("attrs") or {}).items())
+                    text_str = " ".join(str(item.get("text") or "").split())[:120]
+                    print(f"  <{item.get('tag', '?')}> {attrs_str} {text_str}".rstrip())
+            return
+
+        if action == "fill":
+            value = _read_text_arg(args.value, use_stdin=args.stdin, label="value")
+            result = client.call("page_fill", {"selector": args.selector, "value": value, "tab_id": args.tab_id})
+            _print_json(result) if as_json else print(f"Filled {args.selector}")
+            return
+
+        if action == "press":
+            result = client.call("page_press", {"key": args.key, "selector": args.selector, "tab_id": args.tab_id})
+            _print_json(result) if as_json else print(f"Pressed {args.key}")
+            return
+
+        if action == "scroll":
+            result = client.call("page_scroll", {"x": args.x, "y": args.y, "tab_id": args.tab_id})
+            _print_json(result) if as_json else print(f"Scrolled to ({result.get('x')}, {result.get('y')})")
+            return
+
+        if action == "screenshot":
+            if args.output:
+                raw, mime = client.screenshot_bytes(tab_id=args.tab_id, fmt=args.format, full_page=args.full_page)
+                out_path = Path(args.output).expanduser()
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(raw)
+                payload = {"saved": str(out_path), "bytes": len(raw), "mimeType": mime}
+                _print_json(payload) if as_json else print(f"Saved screenshot ({len(raw)} bytes) -> {out_path}")
+            else:
+                result = client.call("page_screenshot", {"tab_id": args.tab_id, "format": args.format, "full_page": args.full_page})
+                _print_json(result)
+            return
+
+        if action == "links":
+            links = client.links(tab_id=args.tab_id, pattern=args.match)
+            if as_json:
+                _print_json(links)
+            else:
+                for item in links:
+                    print(f"{item['href']}\t{item['text']}")
+            return
+
+        if action == "wait-for":
+            ok = client.wait_for_html(
+                args.pattern,
+                present=not args.gone,
+                tab_id=args.tab_id,
+                timeout=args.timeout,
+                interval=args.interval,
+            )
+            if as_json:
+                _print_json({"matched": ok, "pattern": args.pattern, "gone": args.gone})
+            elif ok:
+                print("ok")
+            else:
+                print(f"Timed out waiting for pattern: {args.pattern}", file=sys.stderr)
+            if not ok:
+                sys.exit(1)
+            return
+
+        if action == "send-prompt":
+            prompt = _read_text_arg(args.prompt, use_stdin=args.stdin, label="prompt")
+            result = client.send_prompt(
+                prompt,
+                url=args.url,
+                tab_id=args.tab_id,
+                new_tab=args.new_tab,
+                site=args.site,
+                composer_selectors=args.composer or None,
+                send_selectors=args.send or None,
+                stop_pattern=args.stop,
+                wait=not args.no_wait,
+                timeout=args.timeout,
+                interval=args.interval,
+            )
+            if as_json:
+                _print_json(result)
+            else:
+                print(f"URL: {result.get('url') or ''}")
+                if result.get("reply"):
+                    print(result["reply"])
+            if not result.get("completed", True):
+                sys.exit(1)
+            return
+
+    except (ExtensionClientError, ValueError) as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)
+
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="echoprofile")
     parser.add_argument(
-        "--device", help="Target arch, laptop, vps, an explicit base URL, or auto for this command"
+        "--device", help="Target arch, omarchy, laptop, vps, an explicit base URL, or auto for this command"
     )
     subparsers = parser.add_subparsers(required=True)
 
@@ -259,7 +460,7 @@ def main() -> None:
 
     p_device = subparsers.add_parser("device", help="Select a browser device or inspect device health")
     device_actions = p_device.add_subparsers(dest="device_action", required=True)
-    p_device_use = device_actions.add_parser("use", help="Persist the target device: auto, arch, laptop, or vps")
+    p_device_use = device_actions.add_parser("use", help="Persist the target device: auto, arch, omarchy, laptop, or vps")
     p_device_use.add_argument("name", choices=["auto", *DEVICE_URLS])
     p_device_use.set_defaults(func=cmd_device)
     p_device_status = device_actions.add_parser("status", help="Show health for each known device")
@@ -320,6 +521,114 @@ def main() -> None:
     p_close = subparsers.add_parser("close", help="Close an active clone")
     p_close.add_argument("clone_id")
     p_close.set_defaults(func=cmd_close)
+
+    p_ext = subparsers.add_parser(
+        "ext",
+        help="Control browser tabs and pages via the EchoProfile browser extension (CLI replacement for extension MCP)",
+    )
+    p_ext.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    p_ext.add_argument("--mcp-port", type=int, default=None, help="Override remote extension HTTP bridge port (default: 8757)")
+    p_ext.add_argument("--http-timeout", type=float, default=45.0, help="HTTP request timeout in seconds (default: 45)")
+    ext_sub = p_ext.add_subparsers(dest="ext_action", required=True)
+
+    ext_sub.add_parser("status", help="Check whether the EchoProfile browser extension is connected").set_defaults(func=cmd_ext)
+    ext_sub.add_parser("tabs", help="List tabs in the extension-controlled browser").set_defaults(func=cmd_ext)
+    ext_sub.add_parser("active-tab", help="Show the active tab").set_defaults(func=cmd_ext)
+
+    p_ext_new = ext_sub.add_parser("new-tab", help="Open a new browser tab")
+    p_ext_new.add_argument("url", nargs="?", default="about:blank", help="URL to open")
+    p_ext_new.add_argument("--background", action="store_true", help="Open tab without focusing it")
+    p_ext_new.set_defaults(func=cmd_ext)
+
+    p_ext_close = ext_sub.add_parser("close-tab", help="Close a browser tab by ID")
+    p_ext_close.add_argument("tab_id", type=int)
+    p_ext_close.set_defaults(func=cmd_ext)
+
+    p_ext_act = ext_sub.add_parser("activate-tab", help="Activate and focus a browser tab by ID")
+    p_ext_act.add_argument("tab_id", type=int)
+    p_ext_act.set_defaults(func=cmd_ext)
+
+    p_ext_nav = ext_sub.add_parser("navigate", help="Navigate a tab (or active tab) to a URL")
+    p_ext_nav.add_argument("url")
+    p_ext_nav.add_argument("--tab-id", type=int, default=None)
+    p_ext_nav.set_defaults(func=cmd_ext)
+
+    for sub_name, help_text in [
+        ("title", "Read title and URL of a tab"),
+        ("text", "Read visible text of a tab"),
+        ("html", "Read full HTML of a tab"),
+    ]:
+        p_sub = ext_sub.add_parser(sub_name, help=help_text)
+        p_sub.add_argument("--tab-id", type=int, default=None)
+        p_sub.set_defaults(func=cmd_ext)
+
+    p_ext_click = ext_sub.add_parser("click", help="Click the first element matching a CSS selector")
+    p_ext_click.add_argument("selector")
+    p_ext_click.add_argument("--text", default=None, help="Match element containing this visible text")
+    p_ext_click.add_argument("--tab-id", type=int, default=None)
+    p_ext_click.set_defaults(func=cmd_ext)
+
+    p_ext_query = ext_sub.add_parser("query", help="Query elements by CSS selector in-page (compact, fast)")
+    p_ext_query.add_argument("selector")
+    p_ext_query.add_argument("--attr", action="append", default=[], help="Attribute name to include (repeatable)")
+    p_ext_query.add_argument("--limit", type=int, default=50, help="Max elements to return (default: 50)")
+    p_ext_query.add_argument("--no-text", action="store_true", help="Omit element text content")
+    p_ext_query.add_argument("--tab-id", type=int, default=None)
+    p_ext_query.set_defaults(func=cmd_ext)
+
+    p_ext_fill = ext_sub.add_parser("fill", help="Fill an input, textarea, or contenteditable element")
+    p_ext_fill.add_argument("selector")
+    p_ext_fill.add_argument("value", nargs="?", default=None, help="Value to enter (or '-' / --stdin)")
+    p_ext_fill.add_argument("--stdin", action="store_true", help="Read value from stdin")
+    p_ext_fill.add_argument("--tab-id", type=int, default=None)
+    p_ext_fill.set_defaults(func=cmd_ext)
+
+    p_ext_press = ext_sub.add_parser("press", help="Press a keyboard key")
+    p_ext_press.add_argument("key")
+    p_ext_press.add_argument("--selector", default=None, help="Optional CSS selector to focus first")
+    p_ext_press.add_argument("--tab-id", type=int, default=None)
+    p_ext_press.set_defaults(func=cmd_ext)
+
+    p_ext_scroll = ext_sub.add_parser("scroll", help="Scroll a tab by pixel offsets")
+    p_ext_scroll.add_argument("--x", type=int, default=0)
+    p_ext_scroll.add_argument("--y", type=int, default=0)
+    p_ext_scroll.add_argument("--tab-id", type=int, default=None)
+    p_ext_scroll.set_defaults(func=cmd_ext)
+
+    p_ext_shot = ext_sub.add_parser("screenshot", help="Capture a screenshot of a tab")
+    p_ext_shot.add_argument("--output", "-o", default=None, help="Write decoded image bytes to this path")
+    p_ext_shot.add_argument("--format", choices=["png", "jpeg"], default="png")
+    p_ext_shot.add_argument("--full-page", action="store_true")
+    p_ext_shot.add_argument("--tab-id", type=int, default=None)
+    p_ext_shot.set_defaults(func=cmd_ext)
+
+    p_ext_links = ext_sub.add_parser("links", help="Extract deduplicated <a> links from a tab")
+    p_ext_links.add_argument("--match", default=None, help="Regex filter on href or link text")
+    p_ext_links.add_argument("--tab-id", type=int, default=None)
+    p_ext_links.set_defaults(func=cmd_ext)
+
+    p_ext_wait = ext_sub.add_parser("wait-for", help="Wait until a regex pattern appears (or disappears with --gone) in page HTML")
+    p_ext_wait.add_argument("pattern")
+    p_ext_wait.add_argument("--gone", action="store_true", help="Wait for pattern to disappear instead of appear")
+    p_ext_wait.add_argument("--tab-id", type=int, default=None)
+    p_ext_wait.add_argument("--timeout", type=float, default=120.0)
+    p_ext_wait.add_argument("--interval", type=float, default=1.0)
+    p_ext_wait.set_defaults(func=cmd_ext)
+
+    p_ext_prompt = ext_sub.add_parser("send-prompt", help="Fill and send a prompt to ChatGPT/Claude web and optionally wait for the reply")
+    p_ext_prompt.add_argument("prompt", nargs="?", default=None, help="Prompt text (or '-' / --stdin)")
+    p_ext_prompt.add_argument("--stdin", action="store_true", help="Read prompt from stdin")
+    p_ext_prompt.add_argument("--url", default=None, help="Optional project or conversation URL to open first")
+    p_ext_prompt.add_argument("--tab-id", type=int, default=None)
+    p_ext_prompt.add_argument("--new-tab", action="store_true", help="Open --url in a new tab instead of navigating")
+    p_ext_prompt.add_argument("--site", choices=["chatgpt", "claude"], default="chatgpt")
+    p_ext_prompt.add_argument("--composer", action="append", default=[], help="Override composer CSS selector (repeatable)")
+    p_ext_prompt.add_argument("--send", action="append", default=[], help="Override send-button CSS selector (repeatable)")
+    p_ext_prompt.add_argument("--stop", default=None, help="Override stop-streaming HTML regex")
+    p_ext_prompt.add_argument("--no-wait", action="store_true", help="Return immediately after sending without waiting for completion")
+    p_ext_prompt.add_argument("--timeout", type=float, default=180.0, help="Seconds to wait for completion (default: 180)")
+    p_ext_prompt.add_argument("--interval", type=float, default=1.5, help="Polling interval in seconds (default: 1.5)")
+    p_ext_prompt.set_defaults(func=cmd_ext)
 
     args = parser.parse_args()
     args.func(args)

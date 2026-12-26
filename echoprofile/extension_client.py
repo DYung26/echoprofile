@@ -1,0 +1,614 @@
+"""Direct CLI client for EchoProfile's extension-backed browser control API."""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import time
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+
+from echoprofile.config import Config, load_config
+from echoprofile.mcp_server import ACTION_MAP, PROTOCOL_VERSION
+from echoprofile.routing import resolve_base_url, resolve_mcp_http_url
+
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_PLAYBOOKS_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "maestro" / "browser-playbooks.json"
+
+_DEFAULT_SITE_SELECTORS: dict[str, dict[str, Any]] = {
+    "chatgpt": {
+        "composer": [
+            "div[data-composer-markdown][contenteditable='true']",
+            "div.ProseMirror[contenteditable='true']",
+            "div[role='textbox'][contenteditable='true']",
+            "#prompt-textarea",
+            "textarea[data-id='root']",
+        ],
+        "send": [
+            "button[data-testid='send-button']",
+            "button[aria-label='Send prompt']",
+            "button[aria-label='Send']",
+        ],
+        "stop_pattern": r'data-testid="stop-button"|aria-label="Stop streaming"',
+        "composer_pattern": r'data-composer-markdown|ProseMirror|role="textbox"|id="prompt-textarea"',
+    },
+    "claude": {
+        "composer": [
+            "div.ProseMirror[contenteditable='true']",
+            "div[contenteditable='true'][aria-label*='Claude']",
+            "fieldset div[contenteditable='true']",
+        ],
+        "send": [
+            "button[aria-label='Send message']",
+            "button[aria-label='Send Message']",
+        ],
+        "stop_pattern": r'aria-label="Stop response"|aria-label="Stop Response"',
+        "composer_pattern": r'ProseMirror|aria-label="[^"]*Claude',
+    },
+}
+
+
+class ExtensionClientError(RuntimeError):
+    """Raised when an EchoProfile extension action fails."""
+
+
+class _LinkExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.links: list[dict[str, str]] = []
+        self._current_href: str | None = None
+        self._text_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "a":
+            attr_map = dict(attrs)
+            href = attr_map.get("href")
+            if href:
+                self._current_href = href
+                self._text_parts = []
+
+    def handle_data(self, data: str) -> None:
+        if self._current_href is not None:
+            self._text_parts.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "a" and self._current_href is not None:
+            text = " ".join("".join(self._text_parts).split())
+            self.links.append({"href": self._current_href, "text": text})
+            self._current_href = None
+            self._text_parts = []
+
+
+_HTML_VOID_ELEMENTS = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+)
+
+
+class _AssistantMessageExtractor(HTMLParser):
+    """Extract text content of assistant reply elements (ChatGPT & Claude)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: list[str] = []
+        self._depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_lower = tag.lower()
+        if self._depth > 0:
+            if tag_lower not in _HTML_VOID_ELEMENTS:
+                self._depth += 1
+            if tag_lower in {"p", "br", "li", "div", "pre", "h1", "h2", "h3", "h4"}:
+                self._parts.append("\n")
+            return
+        attr_map = dict(attrs)
+        cls = attr_map.get("class") or ""
+        if (
+            attr_map.get("data-message-author-role") == "assistant"
+            or "data-dil-response" in attr_map
+            or "font-claude-response" in cls
+            or "font-claude-message" in cls
+        ):
+            self._depth = 1
+            self._parts = []
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._depth > 0 and tag.lower() == "br":
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._depth > 0:
+            self._parts.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._depth > 0:
+            self._depth -= 1
+            if self._depth == 0:
+                text = "".join(self._parts).strip()
+                text = re.sub(r"\n{3,}", "\n\n", text)
+                if text:
+                    self.messages.append(text)
+                self._parts = []
+
+
+def extract_links_from_html(html: str, pattern: str | None = None) -> list[dict[str, str]]:
+    parser = _LinkExtractor()
+    parser.feed(html)
+    regex = re.compile(pattern) if pattern else None
+    seen: set[str] = set()
+    results: list[dict[str, str]] = []
+    for item in parser.links:
+        href = item["href"]
+        if regex and not (regex.search(href) or regex.search(item["text"])):
+            continue
+        if href in seen:
+            continue
+        seen.add(href)
+        results.append(item)
+    return results
+
+
+def extract_assistant_messages(html: str) -> list[str]:
+    parser = _AssistantMessageExtractor()
+    parser.feed(html)
+    return parser.messages
+
+
+def extract_chatgpt_replies_from_text(text: str) -> list[str]:
+    """Extract assistant reply blocks from ChatGPT's compact innerText (`ChatGPT said:`)."""
+    if not text or "ChatGPT said:" not in text:
+        return []
+    parts = text.split("ChatGPT said:")[1:]
+    replies: list[str] = []
+    stop_markers = (
+        "\nYou said:",
+        "\nChatGPT can make mistakes.",
+        "\nLatest response",
+    )
+    for part in parts:
+        chunk = part
+        for marker in stop_markers:
+            idx = chunk.find(marker)
+            if idx != -1:
+                chunk = chunk[:idx]
+        cleaned = chunk.strip()
+        if cleaned:
+            replies.append(cleaned)
+    return replies
+
+
+def load_site_selectors(site: str, playbooks_path: Path | None = None) -> dict[str, Any]:
+    site_key = site.strip().lower()
+    base = dict(_DEFAULT_SITE_SELECTORS.get(site_key, _DEFAULT_SITE_SELECTORS["chatgpt"]))
+    path = playbooks_path or _PLAYBOOKS_PATH
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for pb in data.get("playbooks", []):
+            if pb.get("site") == site_key and pb.get("action") == "send_prompt":
+                selectors = pb.get("selectors") or {}
+                if selectors.get("composer"):
+                    base["composer"] = list(selectors["composer"])
+                if selectors.get("send_button"):
+                    base["send"] = list(selectors["send_button"])
+                break
+    except (OSError, ValueError, TypeError):
+        pass
+    return base
+
+
+def is_local_base_url(base_url: str, config: Config) -> bool:
+    host = (urlparse(base_url).hostname or "").lower()
+    config_host = (urlparse(config.base_url).hostname or "").lower()
+    return host in _LOCAL_HOSTS or (bool(host) and host == config_host)
+
+
+def _parse_mcp_http_payload(response: httpx.Response) -> dict[str, Any]:
+    text = response.text.strip()
+    if not text:
+        raise ExtensionClientError(f"Empty response from EchoProfile extension MCP HTTP ({response.status_code})")
+    if text.startswith("{") or text.startswith("["):
+        data = response.json()
+        return data[0] if isinstance(data, list) and data else data
+    # Handle SSE stream format (`data: {...}`)
+    for line in text.splitlines():
+        if line.startswith("data:"):
+            payload = line[5:].strip()
+            if payload:
+                return json.loads(payload)
+    raise ExtensionClientError(f"Unrecognized MCP HTTP response: {text[:200]}")
+
+
+class ExtensionClient:
+    """Calls EchoProfile extension actions via direct local API or remote HTTP MCP."""
+
+    def __init__(
+        self,
+        config: Config | None = None,
+        *,
+        device: str | None = None,
+        mcp_port: int | None = None,
+        timeout: float = 45.0,
+    ) -> None:
+        self.config = config or load_config()
+        self.base_url = resolve_base_url(self.config, device).rstrip("/")
+        self.mcp_http_url = resolve_mcp_http_url(self.base_url, mcp_port)
+        self.timeout = timeout
+
+    def status(self) -> dict[str, Any]:
+        try:
+            with httpx.Client(timeout=min(self.timeout, 10.0)) as client:
+                response = client.get(f"{self.base_url}/extension/status")
+                response.raise_for_status()
+                return response.json()
+        except httpx.HTTPError as error:
+            raise ExtensionClientError(f"Could not reach EchoProfile server at {self.base_url}: {error}") from error
+
+    def _call_local_action(self, action: str, payload: dict[str, Any]) -> Any:
+        with httpx.Client(timeout=self.timeout) as client:
+            response = client.post(
+                f"{self.base_url}/extension/action",
+                json={"action": action, "payload": payload},
+                headers={"Authorization": f"Bearer {self.config.extension_token}"},
+            )
+            if response.status_code >= 400:
+                try:
+                    detail = response.json().get("detail", response.text)
+                except Exception:
+                    detail = response.text
+                raise ExtensionClientError(f"Extension action {action!r} failed ({response.status_code}): {detail}")
+            return response.json()
+
+    def _call_remote_mcp(self, tool_name: str, arguments: dict[str, Any]) -> Any:
+        body = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": arguments},
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": PROTOCOL_VERSION,
+        }
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                response = client.post(self.mcp_http_url, json=body, headers=headers)
+        except httpx.HTTPError as error:
+            raise ExtensionClientError(
+                f"Could not reach remote EchoProfile extension HTTP bridge at {self.mcp_http_url}: {error}"
+            ) from error
+        if response.status_code >= 400:
+            raise ExtensionClientError(
+                f"Remote EchoProfile extension HTTP bridge returned {response.status_code} at {self.mcp_http_url}"
+            )
+        rpc = _parse_mcp_http_payload(response)
+        if "error" in rpc:
+            err = rpc["error"]
+            raise ExtensionClientError(f"Remote extension MCP error: {err.get('message', err)}")
+        result = rpc.get("result") or {}
+        content = result.get("content") or []
+        if result.get("isError"):
+            message = content[0].get("text", "Tool execution failed") if content else "Tool execution failed"
+            raise ExtensionClientError(f"Remote extension tool {tool_name!r} failed: {message}")
+        if not content:
+            return None
+        first = content[0]
+        if first.get("type") == "image":
+            mime = first.get("mimeType", "image/png")
+            data = first.get("data", "")
+            return {"dataUrl": f"data:{mime};base64,{data}", "mimeType": mime, "data": data}
+        text = first.get("text", "")
+        try:
+            return json.loads(text)
+        except (ValueError, TypeError):
+            return text
+
+    def call(self, tool_name: str, arguments: dict[str, Any] | None = None) -> Any:
+        args = {k: v for k, v in (arguments or {}).items() if v is not None}
+        if tool_name == "browser_status":
+            return self.status()
+        if tool_name not in ACTION_MAP:
+            raise ExtensionClientError(f"Unknown EchoProfile extension tool: {tool_name}")
+        if is_local_base_url(self.base_url, self.config) and self.config.extension_token:
+            action, payload_builder = ACTION_MAP[tool_name]
+            return self._call_local_action(action, payload_builder(args))
+        return self._call_remote_mcp(tool_name, args)
+
+    def screenshot_bytes(
+        self,
+        *,
+        tab_id: int | None = None,
+        fmt: str = "png",
+        full_page: bool = False,
+    ) -> tuple[bytes, str]:
+        result = self.call("page_screenshot", {"tab_id": tab_id, "format": fmt, "full_page": full_page})
+        if isinstance(result, dict) and isinstance(result.get("data"), str):
+            return base64.b64decode(result["data"]), result.get("mimeType", f"image/{fmt}")
+        if isinstance(result, dict) and isinstance(result.get("dataUrl"), str):
+            header, encoded = result["dataUrl"].split(",", 1)
+            mime = header[5:].split(";", 1)[0]
+            return base64.b64decode(encoded), mime
+        raise ExtensionClientError("Unexpected screenshot response payload")
+
+    def query(
+        self,
+        selector: str,
+        *,
+        attrs: list[str] | None = None,
+        limit: int = 50,
+        include_text: bool = True,
+        tail: bool = False,
+        tab_id: int | None = None,
+    ) -> dict[str, Any]:
+        return self.call(
+            "page_query",
+            {
+                "selector": selector,
+                "attrs": attrs or [],
+                "limit": limit,
+                "include_text": include_text,
+                "tail": tail,
+                "tab_id": tab_id,
+            },
+        )
+
+    def _try_query(
+        self,
+        selector: str,
+        *,
+        attrs: list[str] | None = None,
+        limit: int = 50,
+        include_text: bool = True,
+        tail: bool = False,
+        tab_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Use fast in-page page.query when supported, returning None if remote extension is older."""
+        try:
+            result = self.query(selector, attrs=attrs, limit=limit, include_text=include_text, tail=tail, tab_id=tab_id)
+            return result if isinstance(result, dict) and "count" in result else None
+        except ExtensionClientError:
+            return None
+
+    def links(self, *, tab_id: int | None = None, pattern: str | None = None) -> list[dict[str, str]]:
+        queried = self._try_query("a[href]", attrs=["href"], limit=0, include_text=True, tab_id=tab_id)
+        if queried is not None:
+            regex = re.compile(pattern) if pattern else None
+            seen: set[str] = set()
+            results: list[dict[str, str]] = []
+            for item in queried.get("items", []):
+                href = (item.get("attrs") or {}).get("href", "")
+                text = " ".join(str(item.get("text") or "").split())
+                if not href or href in seen:
+                    continue
+                if regex and not (regex.search(href) or regex.search(text)):
+                    continue
+                seen.add(href)
+                results.append({"href": href, "text": text})
+            return results
+        html = self.call("page_html", {"tab_id": tab_id})
+        if not isinstance(html, str):
+            raise ExtensionClientError("Expected HTML string from page_html")
+        return extract_links_from_html(html, pattern=pattern)
+
+    def wait_for_selector(
+        self,
+        selector: str,
+        *,
+        present: bool = True,
+        tab_id: int | None = None,
+        timeout: float = 120.0,
+        interval: float = 0.8,
+        fallback_html_pattern: str | None = None,
+    ) -> bool:
+        deadline = time.monotonic() + timeout
+        use_query = True
+        regex = re.compile(fallback_html_pattern) if fallback_html_pattern else None
+        while True:
+            if use_query:
+                queried = self._try_query(selector, limit=1, include_text=False, tab_id=tab_id)
+                if queried is not None:
+                    matched = int(queried.get("count", 0)) > 0
+                    if matched == present:
+                        return True
+                    if time.monotonic() >= deadline:
+                        return False
+                    time.sleep(interval)
+                    continue
+                use_query = False
+            if regex is None:
+                raise ExtensionClientError(f"Remote extension does not support page.query for selector {selector!r}")
+            html = self.call("page_html", {"tab_id": tab_id})
+            matched = isinstance(html, str) and bool(regex.search(html))
+            if matched == present:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(interval)
+
+    def wait_for_html(
+        self,
+        pattern: str,
+        *,
+        present: bool = True,
+        tab_id: int | None = None,
+        timeout: float = 120.0,
+        interval: float = 1.0,
+    ) -> bool:
+        regex = re.compile(pattern)
+        deadline = time.monotonic() + timeout
+        while True:
+            html = self.call("page_html", {"tab_id": tab_id})
+            matched = isinstance(html, str) and bool(regex.search(html))
+            if matched == present:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(interval)
+
+    def send_prompt(
+        self,
+        prompt: str,
+        *,
+        url: str | None = None,
+        tab_id: int | None = None,
+        new_tab: bool = False,
+        site: str = "chatgpt",
+        composer_selectors: list[str] | None = None,
+        send_selectors: list[str] | None = None,
+        stop_pattern: str | None = None,
+        wait: bool = True,
+        timeout: float = 180.0,
+        interval: float = 1.5,
+    ) -> dict[str, Any]:
+        site_cfg = load_site_selectors(site)
+        site_key = site.strip().lower()
+        composers = composer_selectors or site_cfg["composer"]
+        sends = send_selectors or site_cfg["send"]
+        stop_re = re.compile(stop_pattern or site_cfg["stop_pattern"])
+        assistant_selector = (
+            ".font-claude-response, .font-claude-message, [data-message-author-role='assistant']"
+            if site_key == "claude"
+            else "[data-dil-response], [data-message-author-role='assistant']"
+        )
+        stop_selector = (
+            "button[data-testid='stop-button'], button[aria-label='Stop streaming'], "
+            "button[aria-label='Stop response'], button[aria-label='Stop Response']"
+        )
+
+        target_tab_id = tab_id
+        if url:
+            if new_tab:
+                created = self.call("new_tab", {"url": url, "active": True})
+                target_tab_id = created.get("id") if isinstance(created, dict) else target_tab_id
+            else:
+                nav = self.call("navigate", {"url": url, "tab_id": target_tab_id})
+                if isinstance(nav, dict) and nav.get("tabId") is not None:
+                    target_tab_id = nav["tabId"]
+        elif target_tab_id is None:
+            # Pin the active tab once at start so switching tabs mid-turn cannot redirect clicks/polls.
+            active = self.call("active_tab")
+            if isinstance(active, dict) and active.get("id") is not None:
+                target_tab_id = active["id"]
+
+        # Wait for and fill composer first so any navigation has hydrated before capturing reply baseline.
+        matched_composer: str | None = None
+        last_err: Exception | None = None
+        fill_deadline = time.monotonic() + (25.0 if url else 5.0)
+        while matched_composer is None:
+            for selector in composers:
+                try:
+                    filled = self.call("page_fill", {"selector": selector, "value": prompt, "tab_id": target_tab_id})
+                    if isinstance(filled, dict) and filled.get("filled"):
+                        matched_composer = selector
+                        break
+                    last_err = ExtensionClientError(f"page_fill returned empty result for {selector!r}")
+                except ExtensionClientError as error:
+                    last_err = error
+            if matched_composer is not None or time.monotonic() >= fill_deadline:
+                break
+            time.sleep(0.8)
+        if matched_composer is None:
+            raise ExtensionClientError(f"Could not fill composer using selectors {composers}: {last_err}")
+
+        # Capture reply baseline AFTER destination page is hydrated and BEFORE clicking send.
+        before_q = self._try_query(assistant_selector, limit=1, include_text=False, tail=True, tab_id=target_tab_id)
+        supports_query = before_q is not None
+        if supports_query:
+            before_count = int(before_q.get("count", 0))
+        elif site_key == "chatgpt":
+            raw_before = self.call("page_text", {"tab_id": target_tab_id})
+            before_count = len(extract_chatgpt_replies_from_text(raw_before if isinstance(raw_before, str) else ""))
+        else:
+            raw_before_html = self.call("page_html", {"tab_id": target_tab_id})
+            before_count = len(extract_assistant_messages(raw_before_html if isinstance(raw_before_html, str) else ""))
+
+        # Brief yield so React/ProseMirror enables the send button after input event.
+        time.sleep(0.3)
+
+        sent_via: str | None = None
+        for selector in sends:
+            try:
+                clicked = self.call("page_click", {"selector": selector, "tab_id": target_tab_id})
+                if isinstance(clicked, dict) and clicked.get("clicked"):
+                    sent_via = f"click:{selector}"
+                    break
+            except ExtensionClientError:
+                continue
+        if sent_via is None:
+            self.call("page_press", {"key": "Enter", "selector": matched_composer, "tab_id": target_tab_id})
+            sent_via = f"press:Enter:{matched_composer}"
+
+        completed = not wait
+        reply = ""
+        if wait:
+            deadline = time.monotonic() + timeout
+            last_candidate = ""
+            stable_ticks = 0
+            while time.monotonic() < deadline:
+                time.sleep(interval)
+                if supports_query:
+                    stop_q = self._try_query(stop_selector, limit=1, include_text=False, tab_id=target_tab_id)
+                    streaming = bool(stop_q and int(stop_q.get("count", 0)) > 0)
+                    after_q = self._try_query(assistant_selector, limit=5, include_text=True, tail=True, tab_id=target_tab_id)
+                    total_count = int(after_q.get("count", 0)) if after_q else 0
+                    items = [
+                        str(it.get("text") or "").strip()
+                        for it in (after_q.get("items", []) if after_q else [])
+                        if str(it.get("text") or "").strip()
+                    ]
+                    if total_count > before_count and items:
+                        candidate = items[-1]
+                        if not streaming and candidate == last_candidate:
+                            if stop_pattern:
+                                html = self.call("page_html", {"tab_id": target_tab_id})
+                                if isinstance(html, str) and stop_re.search(html):
+                                    continue
+                            reply = candidate
+                            completed = True
+                            break
+                        last_candidate = candidate
+                else:
+                    candidate = ""
+                    if site_key == "chatgpt":
+                        text = self.call("page_text", {"tab_id": target_tab_id})
+                        replies = extract_chatgpt_replies_from_text(text if isinstance(text, str) else "")
+                        if len(replies) > before_count:
+                            candidate = replies[-1]
+                    else:
+                        html_poll = self.call("page_html", {"tab_id": target_tab_id})
+                        msgs = extract_assistant_messages(html_poll if isinstance(html_poll, str) else "")
+                        if len(msgs) > before_count:
+                            candidate = msgs[-1]
+                    if candidate:
+                        if candidate == last_candidate:
+                            stable_ticks += 1
+                            if stable_ticks >= 1:
+                                # Confirm generation is not merely paused mid-stream via stop_pattern.
+                                html = self.call("page_html", {"tab_id": target_tab_id})
+                                if isinstance(html, str) and stop_re.search(html):
+                                    stable_ticks = 0
+                                    continue
+                                reply = candidate
+                                completed = True
+                                break
+                        else:
+                            last_candidate = candidate
+                            stable_ticks = 0
+            if not reply and last_candidate:
+                reply = last_candidate
+
+        meta = self.call("page_title", {"tab_id": target_tab_id})
+        return {
+            "tab_id": target_tab_id,
+            "url": meta.get("url") if isinstance(meta, dict) else url,
+            "title": meta.get("title") if isinstance(meta, dict) else "",
+            "composer": matched_composer,
+            "sent_via": sent_via,
+            "completed": completed,
+            "reply": reply,
+        }

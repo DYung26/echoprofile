@@ -10,10 +10,17 @@ from echoprofile.config import Config
 
 DEVICE_URLS = {
     "arch": "http://100.76.52.7:8756",
+    "omarchy": "http://100.64.109.86:8756",
     "laptop": "http://100.98.45.0:8756",
     "vps": "http://100.82.234.105:8756",
 }
-_DEFAULT_FAILOVER_URLS = (DEVICE_URLS["arch"], DEVICE_URLS["laptop"], DEVICE_URLS["vps"])
+_DEFAULT_FAILOVER_URLS = (
+    DEVICE_URLS["arch"],
+    DEVICE_URLS["omarchy"],
+    DEVICE_URLS["laptop"],
+    DEVICE_URLS["vps"],
+)
+_DEFAULT_MCP_HTTP_PORT = 8757
 _DEVICE_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "echoprofile" / "device"
 _HEALTH_TIMEOUT_S = 0.8
 _AUTO_FALLBACK_ENV = "ECHOPROFILE_AUTO_FALLBACK"
@@ -56,7 +63,7 @@ def save_device(device: str) -> None:
     """Persist a device choice for future CLI commands."""
     normalized = device.strip().lower()
     if normalized not in {"auto", *DEVICE_URLS}:
-        raise ValueError(f"Unknown device {device!r}; choose auto, arch, laptop, or vps")
+        raise ValueError(f"Unknown device {device!r}; choose auto, arch, omarchy, laptop, or vps")
     _DEVICE_CONFIG.parent.mkdir(parents=True, exist_ok=True)
     _DEVICE_CONFIG.write_text(normalized + "\n", encoding="utf-8")
 
@@ -82,7 +89,7 @@ def resolve_base_url(config: Config, device: str | None = None) -> str:
             return DEVICE_URLS[choice]
         if choice.startswith(("http://", "https://")):
             return choice.rstrip("/")
-        raise ValueError(f"Unknown device {choice!r}; choose auto, arch, laptop, or vps, or provide a URL")
+        raise ValueError(f"Unknown device {choice!r}; choose auto, arch, omarchy, laptop, or vps, or provide a URL")
 
     if not automatic_fallback_enabled():
         return config.base_url
@@ -97,3 +104,16 @@ def resolve_base_url(config: Config, device: str | None = None) -> str:
 def device_status() -> list[tuple[str, str, bool]]:
     """Return known device endpoints and their current health."""
     return [(name, url, is_healthy(url)) for name, url in DEVICE_URLS.items()]
+
+
+def resolve_mcp_http_url(base_url: str, mcp_port: int | None = None) -> str:
+    """Derive the Streamable HTTP MCP endpoint for a given EchoProfile API base URL."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(base_url)
+    scheme = parsed.scheme or "http"
+    host = parsed.hostname or "127.0.0.1"
+    port = mcp_port if mcp_port is not None else int(os.environ.get("ECHOPROFILE_MCP_HTTP_PORT", str(_DEFAULT_MCP_HTTP_PORT)))
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"{scheme}://{host}:{port}/mcp"

@@ -19,7 +19,10 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
 
 def _allowed_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
-    raw = os.environ.get("ECHOPROFILE_MCP_HTTP_ALLOWED_CLIENTS", "172.20.0.0/16,127.0.0.1/32,::1/128")
+    raw = os.environ.get(
+        "ECHOPROFILE_MCP_HTTP_ALLOWED_CLIENTS",
+        "172.20.0.0/16,100.64.0.0/10,127.0.0.1/32,::1/128",
+    )
     return [ipaddress.ip_network(item.strip(), strict=False) for item in raw.split(",") if item.strip()]
 
 
