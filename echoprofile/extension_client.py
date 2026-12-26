@@ -100,7 +100,13 @@ class _AssistantMessageExtractor(HTMLParser):
                 self._parts.append("\n")
             return
         attr_map = dict(attrs)
-        if attr_map.get("data-message-author-role") == "assistant" or "data-dil-response" in attr_map:
+        cls = attr_map.get("class") or ""
+        if (
+            attr_map.get("data-message-author-role") == "assistant"
+            or "data-dil-response" in attr_map
+            or "font-claude-response" in cls
+            or "font-claude-message" in cls
+        ):
             self._depth = 1
             self._parts = []
 
@@ -497,16 +503,14 @@ class ExtensionClient:
         # Capture reply baseline AFTER destination page is hydrated and BEFORE clicking send.
         before_q = self._try_query(assistant_selector, limit=1, include_text=False, tail=True, tab_id=target_tab_id)
         supports_query = before_q is not None
-        before_text = ""
         if supports_query:
             before_count = int(before_q.get("count", 0))
-        else:
+        elif site_key == "chatgpt":
             raw_before = self.call("page_text", {"tab_id": target_tab_id})
-            before_text = raw_before if isinstance(raw_before, str) else ""
-            if site_key == "chatgpt":
-                before_count = len(extract_chatgpt_replies_from_text(before_text))
-            else:
-                before_count = len(before_text)
+            before_count = len(extract_chatgpt_replies_from_text(raw_before if isinstance(raw_before, str) else ""))
+        else:
+            raw_before_html = self.call("page_html", {"tab_id": target_tab_id})
+            before_count = len(extract_assistant_messages(raw_before_html if isinstance(raw_before_html, str) else ""))
 
         # Brief yield so React/ProseMirror enables the send button after input event.
         time.sleep(0.3)
@@ -545,21 +549,26 @@ class ExtensionClient:
                     if total_count > before_count and items:
                         candidate = items[-1]
                         if not streaming and candidate == last_candidate:
+                            if stop_pattern:
+                                html = self.call("page_html", {"tab_id": target_tab_id})
+                                if isinstance(html, str) and stop_re.search(html):
+                                    continue
                             reply = candidate
                             completed = True
                             break
                         last_candidate = candidate
                 else:
-                    text = self.call("page_text", {"tab_id": target_tab_id})
-                    text_str = text if isinstance(text, str) else ""
                     candidate = ""
                     if site_key == "chatgpt":
-                        replies = extract_chatgpt_replies_from_text(text_str)
+                        text = self.call("page_text", {"tab_id": target_tab_id})
+                        replies = extract_chatgpt_replies_from_text(text if isinstance(text, str) else "")
                         if len(replies) > before_count:
                             candidate = replies[-1]
                     else:
-                        if len(text_str) > before_count:
-                            candidate = text_str[before_count:].strip()
+                        html_poll = self.call("page_html", {"tab_id": target_tab_id})
+                        msgs = extract_assistant_messages(html_poll if isinstance(html_poll, str) else "")
+                        if len(msgs) > before_count:
+                            candidate = msgs[-1]
                     if candidate:
                         if candidate == last_candidate:
                             stable_ticks += 1
