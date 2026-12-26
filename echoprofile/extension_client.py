@@ -375,7 +375,7 @@ class ExtensionClient:
             return None
 
     def links(self, *, tab_id: int | None = None, pattern: str | None = None) -> list[dict[str, str]]:
-        queried = self._try_query("a[href]", attrs=["href"], limit=500, include_text=True, tab_id=tab_id)
+        queried = self._try_query("a[href]", attrs=["href"], limit=0, include_text=True, tab_id=tab_id)
         if queried is not None:
             regex = re.compile(pattern) if pattern else None
             seen: set[str] = set()
