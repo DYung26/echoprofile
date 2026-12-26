@@ -19,6 +19,11 @@ def test_mcp_http_rejects_clients_outside_metamcp_network():
     assert response.status_code == 403
 
 
+def test_mcp_http_accepts_tailscale_client():
+    response = request(mcp_http.app, "POST", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, client=("100.82.234.105", 12345))
+    assert response.status_code == 200
+
+
 def test_mcp_http_initialize_and_list_tools():
     initialized = request(mcp_http.app, "POST", {
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -29,7 +34,7 @@ def test_mcp_http_initialize_and_list_tools():
 
     listed = request(mcp_http.app, "POST", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     assert listed.status_code == 200
-    assert len(listed.json()["result"]["tools"]) == len(mcp_server.TOOLS) == 15
+    assert len(listed.json()["result"]["tools"]) == len(mcp_server.TOOLS) == 16
 
 
 def test_mcp_http_notifications_return_accepted():

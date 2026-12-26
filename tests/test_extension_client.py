@@ -164,15 +164,15 @@ class ExtensionClientTests(unittest.TestCase):
     def test_send_prompt_uses_fast_query_when_supported(self) -> None:
         client = ExtensionClient(self.config, device="arch")
         responses = [
-            {"count": 0, "items": []},  # before_q
             {"filled": "div[data-composer-markdown][contenteditable='true']"},  # page_fill
+            {"count": 250, "items": []},  # before_q (tests >200 conversation count!)
             {"clicked": "button[data-testid='send-button']"},  # page_click
             {"count": 1, "items": [{"tag": "button"}]},  # poll 1: stop present
-            {"count": 1, "items": [{"tag": "div", "text": "Fast reply"}]},  # poll 1: partial
+            {"count": 251, "items": [{"tag": "div", "text": "Fast reply"}]},  # poll 1: partial tail
             {"count": 0, "items": []},  # poll 2: stop gone
-            {"count": 1, "items": [{"tag": "div", "text": "Fast reply from ChatGPT!"}]},  # poll 2: final
+            {"count": 251, "items": [{"tag": "div", "text": "Fast reply from ChatGPT!"}]},  # poll 2: final tail
             {"count": 0, "items": []},  # poll 3: stop gone
-            {"count": 1, "items": [{"tag": "div", "text": "Fast reply from ChatGPT!"}]},  # poll 3: stabilized
+            {"count": 251, "items": [{"tag": "div", "text": "Fast reply from ChatGPT!"}]},  # poll 3: stabilized
             {"title": "Test Chat", "url": "https://chatgpt.com/c/fast-123"},  # page_title
         ]
         with patch.object(client, "call", side_effect=responses), patch("time.sleep"):
@@ -191,24 +191,26 @@ class ExtensionClientTests(unittest.TestCase):
     def test_send_prompt_falls_back_to_page_text_when_query_unsupported(self) -> None:
         client = ExtensionClient(self.config, device="arch")
         responses = [
+            {"id": 99, "title": "ChatGPT", "url": "https://chatgpt.com/"},  # active_tab pin
+            {"filled": "div[data-composer-markdown][contenteditable='true']"},  # page_fill
             ExtensionClientError("Unsupported EchoProfile extension action: page.query"),  # before_q
             "Sidebar\nmes projets\n",  # before_text
-            {"filled": "div[data-composer-markdown][contenteditable='true']"},  # page_fill
             {"clicked": "button[aria-label='Send']"},  # page_click
             "You said:\nHi\nChatGPT said:\n\nHello from ChatGPT!\n\nChatGPT can make mistakes.",  # poll 1
             "You said:\nHi\nChatGPT said:\n\nHello from ChatGPT!\n\nChatGPT can make mistakes.",  # poll 2 stabilized
+            "<html><div>done</div></html>",  # stop_pattern HTML check (no stop button)
             {"title": "Test Chat", "url": "https://chatgpt.com/c/123"},  # page_title
         ]
         with patch.object(client, "call", side_effect=responses), patch("time.sleep"):
             result = client.send_prompt(
                 "Say hello",
-                tab_id=10,
                 composer_selectors=["div[data-composer-markdown][contenteditable='true']"],
                 send_selectors=["button[aria-label='Send']"],
                 wait=True,
                 interval=0.01,
             )
         self.assertTrue(result["completed"])
+        self.assertEqual(result["tab_id"], 99)
         self.assertEqual(result["reply"], "Hello from ChatGPT!")
         self.assertEqual(result["url"], "https://chatgpt.com/c/123")
 

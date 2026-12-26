@@ -325,6 +325,7 @@ class ExtensionClient:
         attrs: list[str] | None = None,
         limit: int = 50,
         include_text: bool = True,
+        tail: bool = False,
         tab_id: int | None = None,
     ) -> dict[str, Any]:
         return self.call(
@@ -334,6 +335,7 @@ class ExtensionClient:
                 "attrs": attrs or [],
                 "limit": limit,
                 "include_text": include_text,
+                "tail": tail,
                 "tab_id": tab_id,
             },
         )
@@ -345,11 +347,12 @@ class ExtensionClient:
         attrs: list[str] | None = None,
         limit: int = 50,
         include_text: bool = True,
+        tail: bool = False,
         tab_id: int | None = None,
     ) -> dict[str, Any] | None:
         """Use fast in-page page.query when supported, returning None if remote extension is older."""
         try:
-            result = self.query(selector, attrs=attrs, limit=limit, include_text=include_text, tab_id=tab_id)
+            result = self.query(selector, attrs=attrs, limit=limit, include_text=include_text, tail=tail, tab_id=tab_id)
             return result if isinstance(result, dict) and "count" in result else None
         except ExtensionClientError:
             return None
@@ -446,8 +449,10 @@ class ExtensionClient:
         interval: float = 1.5,
     ) -> dict[str, Any]:
         site_cfg = load_site_selectors(site)
+        site_key = site.strip().lower()
         composers = composer_selectors or site_cfg["composer"]
         sends = send_selectors or site_cfg["send"]
+        stop_re = re.compile(stop_pattern or site_cfg["stop_pattern"])
         assistant_selector = "[data-dil-response], [data-message-author-role='assistant']"
         stop_selector = (
             "button[data-testid='stop-button'], button[aria-label='Stop streaming'], "
@@ -463,17 +468,13 @@ class ExtensionClient:
                 nav = self.call("navigate", {"url": url, "tab_id": target_tab_id})
                 if isinstance(nav, dict) and nav.get("tabId") is not None:
                     target_tab_id = nav["tabId"]
+        elif target_tab_id is None:
+            # Pin the active tab once at start so switching tabs mid-turn cannot redirect clicks/polls.
+            active = self.call("active_tab")
+            if isinstance(active, dict) and active.get("id") is not None:
+                target_tab_id = active["id"]
 
-        # Fast-path capability probe: use in-page page.query if supported, else lightweight page_text.
-        before_q = self._try_query(assistant_selector, limit=200, include_text=False, tab_id=target_tab_id)
-        supports_query = before_q is not None
-        if supports_query:
-            before_count = int(before_q.get("count", 0))
-        else:
-            before_text = self.call("page_text", {"tab_id": target_tab_id})
-            before_count = len(extract_chatgpt_replies_from_text(before_text if isinstance(before_text, str) else ""))
-
-        # Retry filling composer briefly after navigation instead of fetching full page_html.
+        # Wait for and fill composer first so any navigation has hydrated before capturing reply baseline.
         matched_composer: str | None = None
         last_err: Exception | None = None
         fill_deadline = time.monotonic() + (25.0 if url else 5.0)
@@ -492,6 +493,20 @@ class ExtensionClient:
             time.sleep(0.8)
         if matched_composer is None:
             raise ExtensionClientError(f"Could not fill composer using selectors {composers}: {last_err}")
+
+        # Capture reply baseline AFTER destination page is hydrated and BEFORE clicking send.
+        before_q = self._try_query(assistant_selector, limit=1, include_text=False, tail=True, tab_id=target_tab_id)
+        supports_query = before_q is not None
+        before_text = ""
+        if supports_query:
+            before_count = int(before_q.get("count", 0))
+        else:
+            raw_before = self.call("page_text", {"tab_id": target_tab_id})
+            before_text = raw_before if isinstance(raw_before, str) else ""
+            if site_key == "chatgpt":
+                before_count = len(extract_chatgpt_replies_from_text(before_text))
+            else:
+                before_count = len(before_text)
 
         # Brief yield so React/ProseMirror enables the send button after input event.
         time.sleep(0.3)
@@ -520,13 +535,14 @@ class ExtensionClient:
                 if supports_query:
                     stop_q = self._try_query(stop_selector, limit=1, include_text=False, tab_id=target_tab_id)
                     streaming = bool(stop_q and int(stop_q.get("count", 0)) > 0)
-                    after_q = self._try_query(assistant_selector, limit=200, include_text=True, tab_id=target_tab_id)
+                    after_q = self._try_query(assistant_selector, limit=5, include_text=True, tail=True, tab_id=target_tab_id)
+                    total_count = int(after_q.get("count", 0)) if after_q else 0
                     items = [
                         str(it.get("text") or "").strip()
                         for it in (after_q.get("items", []) if after_q else [])
                         if str(it.get("text") or "").strip()
                     ]
-                    if len(items) > before_count:
+                    if total_count > before_count and items:
                         candidate = items[-1]
                         if not streaming and candidate == last_candidate:
                             reply = candidate
@@ -535,12 +551,24 @@ class ExtensionClient:
                         last_candidate = candidate
                 else:
                     text = self.call("page_text", {"tab_id": target_tab_id})
-                    replies = extract_chatgpt_replies_from_text(text if isinstance(text, str) else "")
-                    if len(replies) > before_count:
-                        candidate = replies[-1]
+                    text_str = text if isinstance(text, str) else ""
+                    candidate = ""
+                    if site_key == "chatgpt":
+                        replies = extract_chatgpt_replies_from_text(text_str)
+                        if len(replies) > before_count:
+                            candidate = replies[-1]
+                    else:
+                        if len(text_str) > before_count:
+                            candidate = text_str[before_count:].strip()
+                    if candidate:
                         if candidate == last_candidate:
                             stable_ticks += 1
                             if stable_ticks >= 1:
+                                # Confirm generation is not merely paused mid-stream via stop_pattern.
+                                html = self.call("page_html", {"tab_id": target_tab_id})
+                                if isinstance(html, str) and stop_re.search(html):
+                                    stable_ticks = 0
+                                    continue
                                 reply = candidate
                                 completed = True
                                 break

@@ -152,10 +152,13 @@ async function execute(action, payload) {
     }
     case "page.query": {
       const tab = payload.tabId ? await chrome.tabs.get(Number(payload.tabId)) : await activeTab();
-      return await inPage(tab.id, ({ selector, attrs, limit, includeText }) => {
+      return await inPage(tab.id, ({ selector, attrs, limit, includeText, tail }) => {
         try {
           const nodes = Array.from(document.querySelectorAll(selector));
-          const capped = typeof limit === "number" && limit > 0 ? nodes.slice(0, limit) : nodes;
+          let capped = nodes;
+          if (typeof limit === "number" && limit > 0) {
+            capped = tail ? nodes.slice(-limit) : nodes.slice(0, limit);
+          }
           const attrNames = Array.isArray(attrs) ? attrs : [];
           return {
             count: nodes.length,
@@ -183,6 +186,7 @@ async function execute(action, payload) {
         attrs: payload.attrs || [],
         limit: payload.limit ?? 50,
         includeText: payload.includeText !== false,
+        tail: payload.tail === true,
       }]);
     }
     case "page.fill": {
