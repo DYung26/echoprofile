@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
+import stat
 import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 
 from echoprofile.config import Config
+from echoprofile import cli
 from echoprofile.extension_client import (
     ExtensionClient,
     ExtensionClientError,
@@ -56,6 +60,59 @@ class ExtensionClientTests(unittest.TestCase):
         self.assertEqual(result, [{"id": 1}])
         local_call.assert_called_once_with("tabs.list", {})
         remote_call.assert_not_called()
+
+    def test_provider_api_fetch_uses_direct_extension_action_for_remote_device(self) -> None:
+        client = ExtensionClient(self.config, device="arch")
+        result_payload = {"status": 200, "contentType": "application/json", "body": "{}", "bytes": 2}
+        with patch.object(client, "_call_local_action", return_value=result_payload) as direct_call, patch.object(
+            client, "_call_remote_mcp"
+        ) as mcp_call:
+            result = client.call(
+                "provider_api_fetch",
+                {"url": "https://chatgpt.com/backend-api/conversations?offset=0", "tab_id": 42, "max_bytes": 1024},
+            )
+        self.assertEqual(result, result_payload)
+        direct_call.assert_called_once_with(
+            "provider.api.fetch",
+            {"url": "https://chatgpt.com/backend-api/conversations?offset=0", "tabId": 42, "maxBytes": 1024},
+        )
+        mcp_call.assert_not_called()
+
+    def test_provider_api_fetch_cli_writes_private_file_without_printing_body(self) -> None:
+        body = '{"items":[{"id":"private-conversation-id"}]}'
+        fake_client = Mock()
+        fake_client.call.return_value = {
+            "status": 200,
+            "contentType": "application/json",
+            "body": body,
+            "bytes": len(body.encode()),
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "provider-response.json"
+            args = __import__("argparse").Namespace(
+                ext_action="fetch",
+                url=None,
+                stdin=True,
+                tab_id=42,
+                max_bytes=1024,
+                output=str(output),
+                json=True,
+                device="arch",
+                mcp_port=None,
+                http_timeout=45.0,
+            )
+            stdout = io.StringIO()
+            with patch.object(cli, "load_config", return_value=self.config), patch.object(
+                cli, "ExtensionClient", return_value=fake_client
+            ), patch.object(cli.sys, "stdin", io.StringIO("https://chatgpt.com/backend-api/conversations/123")), contextlib.redirect_stdout(stdout):
+                cli.cmd_ext(args)
+            self.assertEqual(output.read_text(encoding="utf-8"), body)
+            self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+            self.assertNotIn("private-conversation-id", stdout.getvalue())
+            fake_client.call.assert_called_once_with(
+                "provider_api_fetch",
+                {"url": "https://chatgpt.com/backend-api/conversations/123", "tab_id": 42, "max_bytes": 1024},
+            )
 
     def test_remote_call_uses_mcp_http_bridge(self) -> None:
         client = ExtensionClient(self.config, device="arch")

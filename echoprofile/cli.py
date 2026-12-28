@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -268,6 +269,36 @@ def cmd_ext(args: argparse.Namespace) -> None:
         )
         action = args.ext_action
         as_json = getattr(args, "json", False)
+
+        if action == "fetch":
+            url = _read_text_arg(args.url, use_stdin=args.stdin, label="provider API URL").strip()
+            result = client.call(
+                "provider_api_fetch",
+                {"url": url, "tab_id": args.tab_id, "max_bytes": args.max_bytes},
+            )
+            if not isinstance(result, dict) or not isinstance(result.get("body"), str):
+                raise ExtensionClientError("Provider API fetch returned an invalid response")
+            output = Path(args.output).expanduser()
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            descriptor = os.open(output, flags, 0o600)
+            try:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                    stream.write(result["body"])
+            except Exception:
+                output.unlink(missing_ok=True)
+                raise
+            metadata = {
+                "status": result.get("status"),
+                "content_type": result.get("contentType"),
+                "bytes": result.get("bytes"),
+                "output": str(output),
+            }
+            _print_json(metadata) if as_json else print(
+                f"HTTP {metadata['status']} {metadata['content_type']} ({metadata['bytes']} bytes)"
+            )
+            return
 
         if action == "status":
             result = client.status()
@@ -539,6 +570,17 @@ def main() -> None:
     p_ext_new.add_argument("url", nargs="?", default="about:blank", help="URL to open")
     p_ext_new.add_argument("--background", action="store_true", help="Open tab without focusing it")
     p_ext_new.set_defaults(func=cmd_ext)
+
+    p_ext_fetch = ext_sub.add_parser(
+        "fetch",
+        help="Fetch a read-only supported-provider API response to a private file (internal automation)",
+    )
+    p_ext_fetch.add_argument("--url", default=None, help="Provider API URL (or pass --stdin)")
+    p_ext_fetch.add_argument("--stdin", action="store_true", help="Read the URL from stdin")
+    p_ext_fetch.add_argument("--tab-id", type=int, default=None, help="Use a task-owned provider tab; otherwise create and close a background tab")
+    p_ext_fetch.add_argument("--output", required=True, help="New private file path for the response body (mode 0600)")
+    p_ext_fetch.add_argument("--max-bytes", type=int, default=12582912, help="Maximum response size (default: 12 MiB; hard cap: 16 MiB)")
+    p_ext_fetch.set_defaults(func=cmd_ext)
 
     p_ext_close = ext_sub.add_parser("close-tab", help="Close a browser tab by ID")
     p_ext_close.add_argument("tab_id", type=int)
