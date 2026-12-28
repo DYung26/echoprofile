@@ -24,6 +24,11 @@ class FakeClient:
         self.link_calls = 0
         self.search_started = False
 
+    @staticmethod
+    def assert_provider_api_path(url: str) -> None:
+        if "/backend-api/conversation/" not in url:
+            raise AssertionError(f"Unexpected ChatGPT API path: {url}")
+
     def call(self, name: str, arguments: dict | None = None):
         arguments = arguments or {}
         self.calls.append((name, arguments))
@@ -32,6 +37,7 @@ class FakeClient:
         if name == "new_tab":
             return {"id": 202, "url": arguments["url"]}
         if name == "provider_api_fetch":
+            self.assert_provider_api_path(arguments["url"])
             session_id = arguments["url"].rsplit("/", 1)[-1]
             payload = self.payloads[session_id]
             body = json.dumps(payload)
@@ -42,6 +48,10 @@ class FakeClient:
         if name in {"activate_tab", "close_tab", "page_click", "page_fill"}:
             return {"ok": True}
         raise AssertionError(f"Unexpected client action: {name}")
+
+    def wait_for_selector(self, selector: str, **kwargs):
+        self.calls.append(("wait_for_selector", {"selector": selector, **kwargs}))
+        return True
 
     def links(self, *, tab_id: int | None = None, pattern: str | None = None):
         self.link_calls += 1
@@ -118,6 +128,17 @@ class ConversationDiscoveryTests(unittest.TestCase):
         self.assertFalse(result["matched"])
         self.assertEqual(result["reason"], "provider_history_incomplete")
         self.assertEqual(result["match_count"], 1)
+
+    def test_duplicate_project_and_direct_links_do_not_consume_candidate_budget(self) -> None:
+        prompt = "Exact prompt in one conversation"
+        session_id = "conversation-555"
+        links = [
+            {"href": f"/g/g-p-test/c/{session_id}", "text": "Project link"},
+            {"href": f"/c/{session_id}", "text": "Direct link"},
+        ]
+        client = FakeClient(links, {session_id: _payload(session_id, [prompt])})
+        result = _find_chatgpt_conversation(client, prompt, max_candidates=1)
+        self.assertTrue(result["matched"], result)
 
     def test_fails_closed_when_candidate_search_is_truncated(self) -> None:
         prompt = "Exact prompt in truncated history"

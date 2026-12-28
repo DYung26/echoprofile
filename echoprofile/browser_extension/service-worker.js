@@ -137,18 +137,18 @@ async function providerApiFetch(payload) {
   const maxBytes = Math.min(Math.max(Number(payload.maxBytes || 12582912), 1), 16777216);
   let tabId = Number.isInteger(Number(payload.tabId)) && Number(payload.tabId) > 0 ? Number(payload.tabId) : null;
   let temporaryTabId = null;
-  if (tabId !== null) {
-    const tab = await chrome.tabs.get(tabId);
-    let tabOrigin = "";
-    try { tabOrigin = new URL(tab.url || "").origin; } catch (_) {}
-    if (tabOrigin !== url.origin) throw new Error("Provider API tab origin does not match the requested URL");
-  } else {
-    const tab = await chrome.tabs.create({ url: url.origin, active: false });
-    tabId = tab.id;
-    temporaryTabId = tab.id;
-    await waitForTabComplete(tabId);
-  }
   try {
+    if (tabId !== null) {
+      const tab = await chrome.tabs.get(tabId);
+      let tabOrigin = "";
+      try { tabOrigin = new URL(tab.url || "").origin; } catch (_) {}
+      if (tabOrigin !== url.origin) throw new Error("Provider API tab origin does not match the requested URL");
+    } else {
+      const tab = await chrome.tabs.create({ url: url.origin, active: false });
+      tabId = tab.id;
+      temporaryTabId = tab.id;
+      await waitForTabComplete(tabId);
+    }
     return await inMainPage(tabId, async ({ targetUrl, limit }) => {
       try {
         const response = await fetch(targetUrl, {
@@ -158,9 +158,37 @@ async function providerApiFetch(payload) {
           redirect: "error",
           headers: { Accept: "application/json" },
         });
-        const body = await response.text();
-        const bytes = new TextEncoder().encode(body).byteLength;
-        if (bytes > limit) return { __echoprofileError: `Provider API response exceeds ${limit} bytes` };
+        const reader = response.body?.getReader();
+        let body;
+        let bytes = 0;
+        if (!reader) {
+          body = await response.text();
+          bytes = new TextEncoder().encode(body).byteLength;
+          if (bytes > limit) return { __echoprofileError: `Provider API response exceeds ${limit} bytes` };
+        } else {
+          const chunks = [];
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              bytes += value.byteLength;
+              if (bytes > limit) {
+                await reader.cancel().catch(() => {});
+                return { __echoprofileError: `Provider API response exceeds ${limit} bytes` };
+              }
+              chunks.push(value);
+            }
+          } finally {
+            reader.releaseLock();
+          }
+          const combined = new Uint8Array(bytes);
+          let offset = 0;
+          for (const chunk of chunks) {
+            combined.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+          body = new TextDecoder("utf-8").decode(combined);
+        }
         return {
           status: response.status,
           contentType: response.headers.get("content-type") || "",

@@ -361,46 +361,59 @@ def _find_chatgpt_conversation(client: ExtensionClient, prompt: str, max_candida
         try:
             client.call("activate_tab", {"tab_id": tab_id})
         except Exception:
-            # Recent-history links and provider API fetch still work in a background tab.
-            pass
+            # Search interaction requires focus; fail closed if the owned tab cannot be activated.
+            return {"matched": False, "reason": "browser_tab_unavailable", "match_count": 0}
+        try:
+            client.wait_for_selector(
+                'button[aria-label="Search"]',
+                tab_id=tab_id,
+                timeout=25,
+                interval=0.5,
+                fallback_html_pattern=r'aria-label="Search"',
+            )
+        except Exception:
+            return {"matched": False, "reason": "conversation_history_unavailable", "match_count": 0}
 
         def collect_links() -> list[dict[str, str]]:
             raw = client.links(tab_id=tab_id, pattern=r"/c/")
             if not isinstance(raw, list):
                 return []
             results: list[dict[str, str]] = []
-            seen: set[str] = set()
+            seen_sessions: set[str] = set()
             for item in raw:
                 if not isinstance(item, dict) or not isinstance(item.get("href"), str):
                     continue
                 href = urljoin("https://chatgpt.com", item["href"])
                 identity = _chatgpt_conversation_id(href)
-                if identity is None or href in seen:
+                if identity is None or identity[0] in seen_sessions:
                     continue
-                seen.add(href)
+                seen_sessions.add(identity[0])
                 results.append({"url": href, "provider_session_id": identity[0], "title": str(item.get("text") or "")})
             return results
 
         candidates = collect_links()
-        if not candidates:
-            time.sleep(1)
-            candidates = collect_links()
 
         def inspect_candidates(items: list[dict[str, str]]) -> None:
             nonlocal skipped, truncated
+            unseen: list[dict[str, str]] = []
+            seen_in_batch: set[str] = set()
+            for item in items:
+                session_id = item["provider_session_id"]
+                if session_id in inspected_ids or session_id in seen_in_batch:
+                    continue
+                seen_in_batch.add(session_id)
+                unseen.append(item)
             remaining = max_candidates - len(inspected_ids)
             if remaining <= 0:
-                truncated = truncated or bool(items)
+                truncated = truncated or bool(unseen)
                 return
-            if len(items) > remaining:
+            if len(unseen) > remaining:
                 truncated = True
-            for item in items[:remaining]:
+            for item in unseen[:remaining]:
                 session_id = item["provider_session_id"]
-                if session_id in inspected_ids:
-                    continue
                 inspected_ids.add(session_id)
                 host = urlsplit(item["url"]).netloc
-                api_url = f"https://{host}/backend-api/conversations/{session_id}"
+                api_url = f"https://{host}/backend-api/conversation/{session_id}"
                 try:
                     response = client.call(
                         "provider_api_fetch",
