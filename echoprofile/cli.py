@@ -466,6 +466,8 @@ def _find_chatgpt_conversation(client: ExtensionClient, prompt: str, max_candida
                 inspect_candidates(searched)
             except Exception:
                 skipped += 1
+        else:
+            truncated = True
 
         if len(matches) > 1:
             return {"matched": False, "reason": "ambiguous_candidates", "match_count": len(matches)}
