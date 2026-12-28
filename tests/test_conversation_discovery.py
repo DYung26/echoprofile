@@ -105,6 +105,30 @@ class ConversationDiscoveryTests(unittest.TestCase):
         self.assertIn("page_fill", names)
         self.assertIn("page_press", names)
 
+    def test_fails_closed_when_any_provider_candidate_could_not_be_checked(self) -> None:
+        prompt = "Exact prompt with one unreadable candidate"
+        matching_id = "conversation-111"
+        unreadable_id = "conversation-222"
+        links = [
+            {"href": f"/c/{matching_id}", "text": "Exact match"},
+            {"href": f"/c/{unreadable_id}", "text": "Unreadable candidate"},
+        ]
+        client = FakeClient(links, {matching_id: _payload(matching_id, [prompt])})
+        result = _find_chatgpt_conversation(client, prompt)
+        self.assertFalse(result["matched"])
+        self.assertEqual(result["reason"], "provider_history_incomplete")
+        self.assertEqual(result["match_count"], 1)
+
+    def test_fails_closed_when_candidate_search_is_truncated(self) -> None:
+        prompt = "Exact prompt in truncated history"
+        session_id = "conversation-333"
+        link = {"href": f"/c/{session_id}", "text": "Exact match"}
+        client = FakeClient([link, {"href": "/c/conversation-444", "text": "Not inspected"}], {session_id: _payload(session_id, [prompt])})
+        result = _find_chatgpt_conversation(client, prompt, max_candidates=1)
+        self.assertFalse(result["matched"])
+        self.assertEqual(result["reason"], "provider_history_incomplete")
+        self.assertTrue(result["truncated"])
+
     def test_fails_closed_for_ambiguous_exact_matches(self) -> None:
         prompt = "Same exact prompt"
         links = [

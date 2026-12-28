@@ -6,7 +6,6 @@ import os
 import re
 import stat
 import time
-import unicodedata
 import shutil
 import subprocess
 from pathlib import Path
@@ -265,7 +264,7 @@ def _read_text_arg(value: str | None, *, use_stdin: bool, label: str) -> str:
 
 
 def _normalize_identity_prompt(value: str) -> str:
-    normalized = unicodedata.normalize("NFC", value.replace("\r\n", "\n").replace("\r", "\n"))
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
     return " ".join(normalized.split())
 
 
@@ -439,8 +438,11 @@ def _find_chatgpt_conversation(client: ExtensionClient, prompt: str, max_candida
 
         inspected_ids: set[str] = set()
         # Reserve budget for provider search; recent sidebar links are only a fast first pass.
-        inspect_candidates(candidates[: min(10, max_candidates)])
-        if not matches and len(inspected_ids) < max_candidates:
+        recent_limit = min(10, max_candidates)
+        if max_candidates <= 10 and len(candidates) > recent_limit:
+            truncated = True
+        inspect_candidates(candidates[:recent_limit])
+        if len(inspected_ids) < max_candidates:
             query = _history_search_query(expected)
             try:
                 client.call("page_click", {"selector": 'button[aria-label="Search"]', "tab_id": tab_id})
@@ -454,6 +456,14 @@ def _find_chatgpt_conversation(client: ExtensionClient, prompt: str, max_candida
 
         if len(matches) > 1:
             return {"matched": False, "reason": "ambiguous_candidates", "match_count": len(matches)}
+        if skipped or truncated:
+            return {
+                "matched": False,
+                "reason": "provider_history_incomplete",
+                "match_count": len(matches),
+                "skipped_candidates": skipped,
+                "truncated": truncated,
+            }
         if len(matches) == 1:
             item = next(iter(matches.values()))
             return {
@@ -465,13 +475,11 @@ def _find_chatgpt_conversation(client: ExtensionClient, prompt: str, max_candida
                 "title": item["title"],
                 "matched_message_indexes": item["matched_message_indexes"],
                 "discovery_method": "exact_prompt_match",
-                "normalization_version": "nfc-whitespace-v1",
+                "normalization_version": "line_endings_whitespace_case_sensitive_v1",
                 "match_score": 1.0,
                 "match_count": 1,
                 "verified_at": datetime.now(timezone.utc).isoformat(),
             }
-        if skipped or truncated:
-            return {"matched": False, "reason": "provider_history_incomplete", "match_count": 0, "skipped_candidates": skipped, "truncated": truncated}
         return {"matched": False, "reason": "no_exact_match", "match_count": 0, "scanned_candidates": len(inspected_ids)}
     except Exception:
         return {"matched": False, "reason": "provider_history_unavailable", "match_count": 0}
