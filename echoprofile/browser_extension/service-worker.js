@@ -82,129 +82,6 @@ async function inPage(tabId, fn, args = []) {
   return value;
 }
 
-async function inMainPage(tabId, fn, args = []) {
-  const [entry] = await chrome.scripting.executeScript({ target: { tabId }, world: "MAIN", func: fn, args });
-  const value = entry?.result;
-  if (value && typeof value === "object" && "__echoprofileError" in value) {
-    throw new Error(String(value.__echoprofileError || "In-page script failed"));
-  }
-  return value;
-}
-
-async function waitForTabComplete(tabId, timeoutMs = 20000) {
-  const existing = await chrome.tabs.get(tabId);
-  if (existing.status === "complete") return existing;
-  return await new Promise((resolve, reject) => {
-    let settled = false;
-    const cleanup = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      chrome.tabs.onUpdated.removeListener(listener);
-    };
-    const listener = (updatedTabId, changeInfo, tab) => {
-      if (updatedTabId === tabId && changeInfo.status === "complete") {
-        cleanup();
-        resolve(tab);
-      }
-    };
-    const timer = setTimeout(() => {
-      cleanup();
-      reject(new Error(`Timed out loading provider tab ${tabId}`));
-    }, timeoutMs);
-    chrome.tabs.onUpdated.addListener(listener);
-    chrome.tabs.get(tabId).then(tab => {
-      if (tab.status === "complete") {
-        cleanup();
-        resolve(tab);
-      }
-    }).catch(error => {
-      cleanup();
-      reject(error);
-    });
-  });
-}
-
-async function providerApiFetch(payload) {
-  const url = new URL(String(payload.url || ""));
-  const allowedOrigin = new Set(["https://chatgpt.com", "https://chat.openai.com", "https://claude.ai"]);
-  const allowedPath = url.origin === "https://claude.ai"
-    ? url.pathname.startsWith("/api/")
-    : url.pathname.startsWith("/backend-api/");
-  if (url.protocol !== "https:" || !allowedOrigin.has(url.origin) || !allowedPath || url.username || url.password || url.hash) {
-    throw new Error("Provider API fetch only permits HTTPS read-only API paths on supported providers");
-  }
-  const maxBytes = Math.min(Math.max(Number(payload.maxBytes || 4194304), 1), 8388608);
-  let tabId = Number.isInteger(Number(payload.tabId)) && Number(payload.tabId) > 0 ? Number(payload.tabId) : null;
-  let temporaryTabId = null;
-  try {
-    if (tabId !== null) {
-      const tab = await chrome.tabs.get(tabId);
-      let tabOrigin = "";
-      try { tabOrigin = new URL(tab.url || "").origin; } catch (_) {}
-      if (tabOrigin !== url.origin) throw new Error("Provider API tab origin does not match the requested URL");
-    } else {
-      const tab = await chrome.tabs.create({ url: url.origin, active: false });
-      tabId = tab.id;
-      temporaryTabId = tab.id;
-      await waitForTabComplete(tabId);
-    }
-    return await inMainPage(tabId, async ({ targetUrl, limit }) => {
-      try {
-        const response = await fetch(targetUrl, {
-          method: "GET",
-          credentials: "include",
-          cache: "no-store",
-          redirect: "error",
-          headers: { Accept: "application/json" },
-        });
-        const reader = response.body?.getReader();
-        let body;
-        let bytes = 0;
-        if (!reader) {
-          body = await response.text();
-          bytes = new TextEncoder().encode(body).byteLength;
-          if (bytes > limit) return { __echoprofileError: `Provider API response exceeds ${limit} bytes` };
-        } else {
-          const chunks = [];
-          try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              bytes += value.byteLength;
-              if (bytes > limit) {
-                await reader.cancel().catch(() => {});
-                return { __echoprofileError: `Provider API response exceeds ${limit} bytes` };
-              }
-              chunks.push(value);
-            }
-          } finally {
-            reader.releaseLock();
-          }
-          const combined = new Uint8Array(bytes);
-          let offset = 0;
-          for (const chunk of chunks) {
-            combined.set(chunk, offset);
-            offset += chunk.byteLength;
-          }
-          body = new TextDecoder("utf-8").decode(combined);
-        }
-        return {
-          status: response.status,
-          contentType: response.headers.get("content-type") || "",
-          body,
-          bytes,
-          url: response.url,
-        };
-      } catch (error) {
-        return { __echoprofileError: String(error?.message || error) };
-      }
-    }, [{ targetUrl: url.href, limit: maxBytes }]);
-  } finally {
-    if (temporaryTabId !== null) await chrome.tabs.remove(temporaryTabId).catch(() => {});
-  }
-}
-
 async function execute(action, payload) {
   switch (action) {
     case "status": {
@@ -394,8 +271,6 @@ async function execute(action, payload) {
       const tab = payload.tabId ? await chrome.tabs.get(Number(payload.tabId)) : await activeTab();
       return await inPage(tab.id, ({ x, y }) => { window.scrollBy(x, y); return { x: window.scrollX, y: window.scrollY }; }, [{ x: Number(payload.x || 0), y: Number(payload.y || 0) }]);
     }
-    case "provider.api.fetch":
-      return await providerApiFetch(payload);
     default:
       throw new Error(`Unsupported EchoProfile extension action: ${action}`);
   }
