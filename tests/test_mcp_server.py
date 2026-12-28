@@ -12,14 +12,6 @@ class McpProtocolTests(unittest.TestCase):
         self.assertIn("tabs_list", {tool["name"] for tool in tools})
         self.assertIn("page_screenshot", {tool["name"] for tool in tools})
 
-    def test_provider_api_fetch_is_cli_only_and_not_exposed_over_mcp(self):
-        self.assertNotIn("provider_api_fetch", {tool["name"] for tool in mcp_server.TOOLS})
-        with self.assertRaisesRegex(ValueError, "reserved for internal CLI workflows"):
-            mcp_server._tool_call(
-                "provider_api_fetch",
-                {"url": "https://chatgpt.com/backend-api/conversations/123"},
-            )
-
     @patch.object(mcp_server, "_call_api", return_value=[{"id": 7, "url": "about:blank"}])
     def test_tool_call_routes_through_extension_api(self, call_api):
         response = mcp_server.handle({

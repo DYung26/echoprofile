@@ -314,12 +314,8 @@ class ExtensionClient:
             return self.status()
         if tool_name not in ACTION_MAP:
             raise ExtensionClientError(f"Unknown EchoProfile extension tool: {tool_name}")
-        action, payload_builder = ACTION_MAP[tool_name]
-        if tool_name == "provider_api_fetch":
-            if not self.config.extension_token:
-                raise ExtensionClientError("Provider API fetch requires the EchoProfile extension token")
-            return self._call_local_action(action, payload_builder(args))
         if is_local_base_url(self.base_url, self.config) and self.config.extension_token:
+            action, payload_builder = ACTION_MAP[tool_name]
             return self._call_local_action(action, payload_builder(args))
         return self._call_remote_mcp(tool_name, args)
 

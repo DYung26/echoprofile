@@ -51,10 +51,7 @@ ACTION_MAP = {
     "page_press": ("page.press", lambda a: {"key": a["key"], **({"selector": a["selector"]} if "selector" in a else {}), **({"tabId": a["tab_id"]} if "tab_id" in a else {})}),
     "page_scroll": ("page.scroll", lambda a: {"x": a.get("x", 0), "y": a.get("y", 0), **({"tabId": a["tab_id"]} if "tab_id" in a else {})}),
     "page_screenshot": ("page.screenshot", lambda a: {"format": a.get("format", "png"), "fullPage": a.get("full_page", False), **({"tabId": a["tab_id"]} if "tab_id" in a else {})}),
-    "provider_api_fetch": ("provider.api.fetch", lambda a: {"url": a["url"], "maxBytes": a.get("max_bytes", 12582912), **({"tabId": a["tab_id"]} if "tab_id" in a else {})}),
 }
-
-CLI_ONLY_ACTIONS = frozenset({"provider_api_fetch"})
 
 
 def _api() -> tuple[str, str]:
@@ -76,8 +73,6 @@ def _call_api(action: str, payload: dict[str, Any] | None = None) -> Any:
 
 
 def _tool_call(name: str, arguments: dict[str, Any]) -> list[dict[str, Any]]:
-    if name in CLI_ONLY_ACTIONS:
-        raise ValueError(f"EchoProfile action {name!r} is reserved for internal CLI workflows")
     if name == "browser_status":
         base_url, _ = _api()
         with httpx.Client(timeout=10.0) as client:
