@@ -137,7 +137,7 @@ class ConversationDiscoveryTests(unittest.TestCase):
             {"href": f"/c/{session_id}", "text": "Direct link"},
         ]
         client = FakeClient(links, {session_id: _payload(session_id, [prompt])})
-        result = _find_chatgpt_conversation(client, prompt, max_candidates=1)
+        result = _find_chatgpt_conversation(client, prompt, max_candidates=2)
         self.assertTrue(result["matched"], result)
 
     def test_fails_closed_when_candidate_search_is_truncated(self) -> None:

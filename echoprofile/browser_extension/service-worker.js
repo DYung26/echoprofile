@@ -134,7 +134,7 @@ async function providerApiFetch(payload) {
   if (url.protocol !== "https:" || !allowedOrigin.has(url.origin) || !allowedPath || url.username || url.password || url.hash) {
     throw new Error("Provider API fetch only permits HTTPS read-only API paths on supported providers");
   }
-  const maxBytes = Math.min(Math.max(Number(payload.maxBytes || 12582912), 1), 16777216);
+  const maxBytes = Math.min(Math.max(Number(payload.maxBytes || 4194304), 1), 8388608);
   let tabId = Number.isInteger(Number(payload.tabId)) && Number(payload.tabId) > 0 ? Number(payload.tabId) : null;
   let temporaryTabId = null;
   try {
