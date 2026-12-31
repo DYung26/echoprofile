@@ -73,8 +73,8 @@ async function activeTab() {
   return tab;
 }
 
-async function inPage(tabId, fn, args = []) {
-  const [entry] = await chrome.scripting.executeScript({ target: { tabId }, func: fn, args });
+async function inPage(tabId, fn, args = [], world = "ISOLATED") {
+  const [entry] = await chrome.scripting.executeScript({ target: { tabId }, world, func: fn, args });
   const value = entry?.result;
   if (value && typeof value === "object" && "__echoprofileError" in value) {
     throw new Error(String(value.__echoprofileError || "In-page script failed"));
@@ -191,7 +191,8 @@ async function execute(action, payload) {
     }
     case "page.fill": {
       const tab = payload.tabId ? await chrome.tabs.get(Number(payload.tabId)) : await activeTab();
-      return await inPage(tab.id, ({ selector, value }) => {
+      const rawValue = String(payload.value ?? "");
+      const prep = await inPage(tab.id, ({ selector, value }) => {
         try {
           const element = document.querySelector(selector);
           if (!element) return { __echoprofileError: `Element not found: ${selector}` };
@@ -201,9 +202,9 @@ async function execute(action, payload) {
             setter?.call(element, value);
             element.dispatchEvent(new Event("input", { bubbles: true }));
             element.dispatchEvent(new Event("change", { bubbles: true }));
-          } else if (element.isContentEditable) {
-            // ProseMirror (ChatGPT, Claude) intercepts native selection + execCommand('insertText')
-            // cleanly, whereas direct textContent mutation is often ignored by the editor state.
+            return { filled: selector };
+          }
+          if (element.isContentEditable) {
             const selection = window.getSelection();
             if (selection) {
               const range = document.createRange();
@@ -211,17 +212,59 @@ async function execute(action, payload) {
               selection.removeAllRanges();
               selection.addRange(range);
             }
-            const inserted = typeof document.execCommand === "function" && document.execCommand("insertText", false, value);
-            if (!inserted) {
-              element.textContent = value;
-              element.dispatchEvent(new InputEvent("input", { bubbles: true, data: value, inputType: "insertText" }));
+            if (typeof document.execCommand === "function") {
+              document.execCommand("delete", false);
             }
-          } else return { __echoprofileError: "Target is not an editable field" };
-          return { filled: selector };
+            return { contentEditable: true };
+          }
+          return { __echoprofileError: "Target is not an editable field" };
         } catch (err) {
           return { __echoprofileError: String(err?.message || err) };
         }
-      }, [{ selector: payload.selector, value: String(payload.value ?? "") }]);
+      }, [{ selector: payload.selector, value: rawValue }]);
+
+      if (prep?.contentEditable) {
+        // Use trusted CDP Input.insertText per line + Shift+Enter between lines so ProseMirror
+        // (ChatGPT, Claude) and other rich-text editors preserve every newline, blank line,
+        // heading, list, inline code, and fenced code block cleanly.
+        const normalized = rawValue.replace(/\r\n?/g, "\n");
+        const lines = normalized.split("\n");
+        await chrome.debugger.attach({ tabId: tab.id }, "1.3");
+        try {
+          const shiftEnter = {
+            key: "Enter",
+            code: "Enter",
+            windowsVirtualKeyCode: 13,
+            nativeVirtualKeyCode: 13,
+            modifiers: 8, // Shift
+          };
+          for (let i = 0; i < lines.length; i += 1) {
+            if (lines[i].length > 0) {
+              await chrome.debugger.sendCommand({ tabId: tab.id }, "Input.insertText", { text: lines[i] });
+            }
+            if (i < lines.length - 1) {
+              await chrome.debugger.sendCommand({ tabId: tab.id }, "Input.dispatchKeyEvent", {
+                ...shiftEnter,
+                type: "rawKeyDown",
+              });
+              await chrome.debugger.sendCommand({ tabId: tab.id }, "Input.dispatchKeyEvent", {
+                ...shiftEnter,
+                type: "char",
+                text: "\r",
+                unmodifiedText: "\r",
+              });
+              await chrome.debugger.sendCommand({ tabId: tab.id }, "Input.dispatchKeyEvent", {
+                ...shiftEnter,
+                type: "keyUp",
+              });
+            }
+          }
+        } finally {
+          await chrome.debugger.detach({ tabId: tab.id }).catch(() => {});
+        }
+        return { filled: payload.selector, lines: lines.length };
+      }
+      return prep;
     }
     case "page.press": {
       const tab = payload.tabId ? await chrome.tabs.get(Number(payload.tabId)) : await activeTab();

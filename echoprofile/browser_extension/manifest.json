@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "EchoProfile Browser Extension",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Connects this browser to the local EchoProfile service for independent extension-backed control.",
   "permissions": [
     "tabs",
