@@ -205,6 +205,28 @@ async function execute(action, payload) {
             return { filled: selector };
           }
           if (element.isContentEditable) {
+            return { contentEditable: true };
+          }
+          return { __echoprofileError: "Target is not an editable field" };
+        } catch (err) {
+          return { __echoprofileError: String(err?.message || err) };
+        }
+      }, [{ selector: payload.selector, value: rawValue }]);
+
+      if (prep?.contentEditable) {
+        // Attach the debugger BEFORE clearing the existing draft so an attach failure
+        // (e.g. another debugger already attached) never wipes unsent composer text.
+        // Use trusted CDP Input.insertText per line + Shift+Enter between lines so ProseMirror
+        // (ChatGPT, Claude) and other rich-text editors preserve every newline, blank line,
+        // heading, list, inline code, and fenced code block cleanly.
+        const normalized = rawValue.replace(/\r\n?/g, "\n");
+        const lines = normalized.split("\n");
+        await chrome.debugger.attach({ tabId: tab.id }, "1.3");
+        try {
+          await inPage(tab.id, selector => {
+            const element = document.querySelector(selector);
+            if (!element) return { __echoprofileError: `Element not found: ${selector}` };
+            element.focus();
             const selection = window.getSelection();
             if (selection) {
               const range = document.createRange();
@@ -215,22 +237,8 @@ async function execute(action, payload) {
             if (typeof document.execCommand === "function") {
               document.execCommand("delete", false);
             }
-            return { contentEditable: true };
-          }
-          return { __echoprofileError: "Target is not an editable field" };
-        } catch (err) {
-          return { __echoprofileError: String(err?.message || err) };
-        }
-      }, [{ selector: payload.selector, value: rawValue }]);
-
-      if (prep?.contentEditable) {
-        // Use trusted CDP Input.insertText per line + Shift+Enter between lines so ProseMirror
-        // (ChatGPT, Claude) and other rich-text editors preserve every newline, blank line,
-        // heading, list, inline code, and fenced code block cleanly.
-        const normalized = rawValue.replace(/\r\n?/g, "\n");
-        const lines = normalized.split("\n");
-        await chrome.debugger.attach({ tabId: tab.id }, "1.3");
-        try {
+            return { cleared: true };
+          }, [payload.selector]);
           const shiftEnter = {
             key: "Enter",
             code: "Enter",
