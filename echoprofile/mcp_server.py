@@ -33,6 +33,7 @@ TOOLS: list[dict[str, Any]] = [
     {"name": "page_press", "description": "Press a keyboard key, optionally focusing an element first.", "inputSchema": {"type": "object", "properties": {"key": {"type": "string"}, "selector": {"type": "string"}, "tab_id": {"type": "integer"}}, "required": ["key"], "additionalProperties": False}},
     {"name": "page_scroll", "description": "Scroll a tab by horizontal and vertical pixel offsets.", "inputSchema": {"type": "object", "properties": {"x": {"type": "integer", "default": 0}, "y": {"type": "integer", "default": 0}, "tab_id": {"type": "integer"}}, "additionalProperties": False}},
     {"name": "page_screenshot", "description": "Capture a screenshot of a tab. Returns an image when supported by the MCP client.", "inputSchema": {"type": "object", "properties": {"format": {"type": "string", "enum": ["png", "jpeg"], "default": "png"}, "full_page": {"type": "boolean", "default": False}, "tab_id": {"type": "integer"}}, "additionalProperties": False}},
+    {"name": "network_fetch", "description": "Perform a bounded, read-only HTTPS GET from a matching open page origin using the browser session for that page. Returns status, content type, byte count, final URL, and text body.", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "max_bytes": {"type": "integer", "minimum": 1, "maximum": 16777216, "default": 16777216}, "tab_id": {"type": "integer"}}, "required": ["url"], "additionalProperties": False}},
 ]
 
 ACTION_MAP = {
@@ -51,6 +52,7 @@ ACTION_MAP = {
     "page_press": ("page.press", lambda a: {"key": a["key"], **({"selector": a["selector"]} if "selector" in a else {}), **({"tabId": a["tab_id"]} if "tab_id" in a else {})}),
     "page_scroll": ("page.scroll", lambda a: {"x": a.get("x", 0), "y": a.get("y", 0), **({"tabId": a["tab_id"]} if "tab_id" in a else {})}),
     "page_screenshot": ("page.screenshot", lambda a: {"format": a.get("format", "png"), "fullPage": a.get("full_page", False), **({"tabId": a["tab_id"]} if "tab_id" in a else {})}),
+    "network_fetch": ("network.fetch", lambda a: {"url": a["url"], "maxBytes": a.get("max_bytes", 16777216), **({"tabId": a["tab_id"]} if "tab_id" in a else {})}),
 }
 
 

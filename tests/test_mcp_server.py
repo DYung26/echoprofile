@@ -11,6 +11,7 @@ class McpProtocolTests(unittest.TestCase):
         tools = mcp_server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
         self.assertIn("tabs_list", {tool["name"] for tool in tools})
         self.assertIn("page_screenshot", {tool["name"] for tool in tools})
+        self.assertIn("network_fetch", {tool["name"] for tool in tools})
 
     @patch.object(mcp_server, "_call_api", return_value=[{"id": 7, "url": "about:blank"}])
     def test_tool_call_routes_through_extension_api(self, call_api):
@@ -21,6 +22,21 @@ class McpProtocolTests(unittest.TestCase):
         call_api.assert_called_once_with("tabs.list", {})
         self.assertFalse(response["result"]["isError"])
 
+
+    @patch.object(mcp_server, "_call_api", return_value={"status": 200, "body": "{}"})
+    def test_network_fetch_uses_extension_page_context(self, call_api):
+        response = mcp_server.handle({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "network_fetch", "arguments": {
+                "url": "https://chatgpt.com/backend-api/conversations/abc12345",
+                "max_bytes": 1024,
+            }},
+        })
+        call_api.assert_called_once_with("network.fetch", {
+            "url": "https://chatgpt.com/backend-api/conversations/abc12345",
+            "maxBytes": 1024,
+        })
+        self.assertFalse(response["result"]["isError"])
 
     @patch.object(mcp_server, "_tool_call", side_effect=RuntimeError("private path /home/dyung/secret"))
     def test_tool_errors_are_logged_but_not_returned(self, _tool_call):

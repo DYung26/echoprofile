@@ -101,6 +101,20 @@ class ExtensionClientTests(unittest.TestCase):
             with self.assertRaises(ExtensionClientError):
                 client.call("page_click", {"selector": "#missing"})
 
+    def test_network_fetch_routes_to_generic_extension_action(self) -> None:
+        client = ExtensionClient(self.config, device="http://127.0.0.1:8756")
+        expected = {"status": 200, "body": "{}"}
+        with patch.object(client, "_call_local_action", return_value=expected) as local_call:
+            result = client.call("network_fetch", {
+                "url": "https://chatgpt.com/backend-api/conversations/abc12345",
+                "max_bytes": 4096,
+            })
+        self.assertEqual(result, expected)
+        local_call.assert_called_once_with("network.fetch", {
+            "url": "https://chatgpt.com/backend-api/conversations/abc12345",
+            "maxBytes": 4096,
+        })
+
     def test_screenshot_bytes_decodes_image(self) -> None:
         client = ExtensionClient(self.config, device="arch")
         encoded = base64.b64encode(b"png-bytes").decode("ascii")
