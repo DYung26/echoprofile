@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -268,6 +269,32 @@ def cmd_ext(args: argparse.Namespace) -> None:
         )
         action = args.ext_action
         as_json = getattr(args, "json", False)
+
+        if action == "network-fetch":
+            url = _read_text_arg(args.url, use_stdin=args.stdin, label="URL").strip()
+            if not url:
+                raise ExtensionClientError("Network fetch URL cannot be empty.")
+            result = client.call("network_fetch", {"url": url, "max_bytes": args.max_bytes, "tab_id": args.tab_id})
+            if not isinstance(result, dict) or not isinstance(result.get("body"), str):
+                raise ExtensionClientError("Network fetch returned an invalid response payload.")
+            output_path = Path(args.output).expanduser()
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(output_path, flags, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as output_file:
+                    output_file.write(result["body"])
+            except Exception:
+                try:
+                    output_path.unlink()
+                except OSError:
+                    pass
+                raise
+            metadata = {key: result.get(key) for key in ("status", "contentType", "bytes", "url")}
+            metadata["content_type"] = metadata.pop("contentType")
+            _print_json(metadata)
+            return
 
         if action == "status":
             result = client.status()
@@ -541,6 +568,14 @@ def main() -> None:
     ext_sub.add_parser("status", help="Check whether the EchoProfile browser extension is connected").set_defaults(func=cmd_ext)
     ext_sub.add_parser("tabs", help="List tabs in the extension-controlled browser").set_defaults(func=cmd_ext)
     ext_sub.add_parser("active-tab", help="Show the active tab").set_defaults(func=cmd_ext)
+
+    p_ext_fetch = ext_sub.add_parser("network-fetch", help="Perform a bounded, read-only HTTPS GET using a matching open page session")
+    p_ext_fetch.add_argument("url", nargs="?", default=None, help="Absolute HTTPS URL (or pass --stdin)")
+    p_ext_fetch.add_argument("--stdin", action="store_true", help="Read URL from stdin")
+    p_ext_fetch.add_argument("--output", required=True, help="Write response body to a new mode-0600 file")
+    p_ext_fetch.add_argument("--max-bytes", type=int, default=16777216, help="Maximum response size in bytes (default: 16777216)")
+    p_ext_fetch.add_argument("--tab-id", type=int, default=None, help="Require a specific same-origin browser tab")
+    p_ext_fetch.set_defaults(func=cmd_ext)
 
     p_ext_new = ext_sub.add_parser("new-tab", help="Open a new browser tab")
     p_ext_new.add_argument("url", nargs="?", default="about:blank", help="URL to open")

@@ -82,8 +82,96 @@ async function inPage(tabId, fn, args = [], world = "ISOLATED") {
   return value;
 }
 
+async function networkFetch(payload) {
+  let target;
+  try {
+    target = new URL(String(payload.url || ""));
+  } catch {
+    throw new Error("Network fetch requires a valid absolute URL.");
+  }
+  if (target.protocol !== "https:" || target.username || target.password || target.hash) {
+    throw new Error("Network fetch only permits credential-free HTTPS URLs without fragments.");
+  }
+  const requestedLimit = Number(payload.maxBytes ?? 16777216);
+  if (!Number.isInteger(requestedLimit) || requestedLimit < 1 || requestedLimit > 16777216) {
+    throw new Error("Network fetch maxBytes must be an integer between 1 and 16777216.");
+  }
+  let tab;
+  if (payload.tabId !== undefined && payload.tabId !== null) {
+    const tabId = Number(payload.tabId);
+    if (!Number.isInteger(tabId) || tabId <= 0) throw new Error("Network fetch tab ID is invalid.");
+    tab = await chrome.tabs.get(tabId);
+    if (new URL(tab.url || "").origin !== target.origin) {
+      throw new Error("Network fetch target origin does not match the selected tab.");
+    }
+  } else {
+    const tabs = await chrome.tabs.query({});
+    tab = tabs.filter(candidate => {
+      try {
+        return candidate.id !== undefined && new URL(candidate.url || "").origin === target.origin;
+      } catch {
+        return false;
+      }
+    }).sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0];
+    if (!tab?.id) throw new Error("Network fetch requires an open HTTPS tab for " + target.origin + ".");
+  }
+  return await inPage(tab.id, async ({ url, maxBytes }) => {
+    try {
+      const response = await fetch(url, {
+        method: "GET",
+        credentials: "include",
+        cache: "no-store",
+        redirect: "error",
+        headers: { Accept: "application/json" },
+      });
+      const reader = response.body?.getReader();
+      const chunks = [];
+      let bytes = 0;
+      if (reader) {
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            bytes += value.byteLength;
+            if (bytes > maxBytes) {
+              await reader.cancel().catch(() => {});
+              return { __echoprofileError: "Network response exceeds " + maxBytes + " bytes." };
+            }
+            chunks.push(value);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      } else {
+        const body = await response.text();
+        const encoded = new TextEncoder().encode(body);
+        bytes = encoded.byteLength;
+        if (bytes > maxBytes) return { __echoprofileError: "Network response exceeds " + maxBytes + " bytes." };
+        chunks.push(encoded);
+      }
+      const combined = new Uint8Array(bytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        combined.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return {
+        status: response.status,
+        contentType: response.headers.get("content-type") || "",
+        bytes,
+        url: response.url,
+        body: new TextDecoder("utf-8").decode(combined),
+      };
+    } catch (error) {
+      return { __echoprofileError: String(error?.message || error) };
+    }
+  }, [{ url: target.href, maxBytes: requestedLimit }], "MAIN");
+}
+
 async function execute(action, payload) {
   switch (action) {
+    case "network.fetch":
+      return await networkFetch(payload);
     case "status": {
       const tabs = await chrome.tabs.query({});
       return { connected: true, extension: chrome.runtime.getManifest().name, tabs: tabs.length };
