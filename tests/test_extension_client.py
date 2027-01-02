@@ -269,6 +269,67 @@ class ExtensionClientTests(unittest.TestCase):
         pressed_keys = [p["key"] for n, p in calls if n == "page_press"]
         self.assertEqual(pressed_keys, ["m", "e", "t", "a"])
 
+    def test_send_prompt_gemini_empty_or_missing_connector_falls_back_to_plain_prompt(self) -> None:
+        client = ExtensionClient(self.config, device="arch")
+        filled_values: list[str] = []
+
+        def fake_call_empty(tool_name: str, args: dict | None = None):
+            payload = dict(args or {})
+            if tool_name == "page_fill":
+                filled_values.append(payload["value"])
+                return {"filled": payload["selector"]}
+            if tool_name == "page_click":
+                return {"clicked": payload["selector"]}
+            if tool_name == "page_query":
+                return {"count": 0, "items": []}
+            if tool_name == "page_title":
+                return {"title": "Gemini", "url": "https://gemini.google.com/app/abc"}
+            return {}
+
+        with patch.object(client, "call", side_effect=fake_call_empty), patch("time.sleep"):
+            result = client.send_prompt(
+                "Plain prompt",
+                tab_id=56,
+                site="gemini",
+                attach_connector="  @  ",
+                wait=False,
+            )
+        self.assertEqual(filled_values, ["Plain prompt"])
+        self.assertNotIn("connector_attached", result)
+
+        # Missing menu / unverified chip falls back to clean plain prompt (connector_attached=False)
+        fallback_fills: list[str] = []
+
+        def fake_call_missing(tool_name: str, args: dict | None = None):
+            payload = dict(args or {})
+            if tool_name == "page_fill":
+                fallback_fills.append(payload["value"])
+                return {"filled": payload["selector"]}
+            if tool_name == "page_press":
+                return {"pressed": payload["key"]}
+            if tool_name == "page_click":
+                return {"clicked": payload["selector"]}
+            if tool_name == "page_query":
+                return {"count": 0, "items": []}
+            if tool_name == "page_title":
+                return {"title": "Gemini", "url": "https://gemini.google.com/app/abc"}
+            return {}
+
+        with (
+            patch.object(client, "call", side_effect=fake_call_missing),
+            patch("time.sleep"),
+            patch("time.monotonic", side_effect=[0.0, 0.0, 1.0, 5.0, 5.0]),
+        ):
+            res_fb = client.send_prompt(
+                "Fallback prompt",
+                tab_id=57,
+                site="gemini",
+                attach_connector="meta",
+                wait=False,
+            )
+        self.assertFalse(res_fb["connector_attached"])
+        self.assertEqual(fallback_fills, ["Fallback prompt\n\n@", "Fallback prompt"])
+
 
 if __name__ == "__main__":
     unittest.main()

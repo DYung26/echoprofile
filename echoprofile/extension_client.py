@@ -484,24 +484,28 @@ class ExtensionClient:
 
         Inserts `prompt + "\\n\\n@"` via `page_fill`, types `connector_query` one character at a time
         via `page_press` so Quill's mention popup filters to the connector, clicks the matching
-        `.cdk-overlay-container button.at-mentions-v2-item[role='menuitem']`, and verifies the
-        resulting `span.inline-chip` inside `div.ql-editor`. If the connector menu does not appear,
-        falls back cleanly by re-filling the plain `prompt` without the trailing `@` trigger.
+        `.cdk-overlay-container button.at-mentions-v2-item[role='menuitem']` by exact text, and
+        verifies the resulting `span.inline-chip` inside `div.ql-editor`. If the connector menu does
+        not appear or chip verification fails, falls back cleanly by re-filling the plain `prompt`
+        without the trailing `@` trigger. Raises `ExtensionClientError` if composer filling fails.
         """
         query = connector_query.strip().lstrip("@")
         if not query:
+            filled = self.call("page_fill", {"selector": composer_selector, "value": prompt, "tab_id": tab_id})
+            if not (isinstance(filled, dict) and filled.get("filled")):
+                raise ExtensionClientError(f"page_fill returned empty result for {composer_selector!r}")
             return False, None
+
         trigger_prompt = f"{prompt.rstrip()}\n\n@"
         filled = self.call("page_fill", {"selector": composer_selector, "value": trigger_prompt, "tab_id": tab_id})
         if not (isinstance(filled, dict) and filled.get("filled")):
-            return False, None
+            raise ExtensionClientError(f"page_fill returned empty result for {composer_selector!r}")
         time.sleep(0.5)
         for ch in query:
             self.call("page_press", {"key": ch, "selector": composer_selector, "tab_id": tab_id})
             time.sleep(0.12)
 
         menu_deadline = time.monotonic() + 3.5
-        matched_label: str | None = None
         while time.monotonic() < menu_deadline:
             q = self._try_query(
                 _GEMINI_AT_MENTION_ITEM_SELECTOR,
@@ -511,33 +515,47 @@ class ExtensionClient:
                 tab_id=tab_id,
             )
             if q and int(q.get("count", 0)) > 0:
-                items = q.get("items") or []
-                if items and isinstance(items[0], dict):
+                items = [it for it in (q.get("items") or []) if isinstance(it, dict)]
+                chosen = next(
+                    (
+                        it
+                        for it in items
+                        if query.lower()
+                        in (
+                            str((it.get("attrs") or {}).get("aria-label") or "")
+                            + " "
+                            + str(it.get("text") or "")
+                        ).lower()
+                    ),
+                    items[0] if items else None,
+                )
+                if chosen is not None:
+                    first_line = str(chosen.get("text") or "").splitlines()[0].strip() if chosen.get("text") else ""
                     matched_label = (
-                        (items[0].get("attrs") or {}).get("aria-label")
-                        or str(items[0].get("text") or "").splitlines()[0]
+                        str((chosen.get("attrs") or {}).get("aria-label") or "").strip()
+                        or first_line
                         or query
                     )
-                try:
-                    clicked = self.call(
-                        "page_click",
-                        {"selector": _GEMINI_AT_MENTION_ITEM_SELECTOR, "tab_id": tab_id},
-                    )
-                    if isinstance(clicked, dict) and clicked.get("clicked"):
-                        time.sleep(0.6)
-                        chip_q = self._try_query(
-                            _GEMINI_CONNECTOR_CHIP_SELECTOR,
-                            limit=5,
-                            include_text=True,
-                            tab_id=tab_id,
-                        )
-                        if chip_q and int(chip_q.get("count", 0)) > 0:
-                            return True, matched_label
-                        # Click succeeded even if chip selector changed; keep going.
-                        return True, matched_label
-                except ExtensionClientError:
-                    pass
-                break
+                    click_args: dict[str, Any] = {
+                        "selector": _GEMINI_AT_MENTION_ITEM_SELECTOR,
+                        "tab_id": tab_id,
+                    }
+                    if first_line:
+                        click_args["text"] = first_line
+                    try:
+                        clicked = self.call("page_click", click_args)
+                        if isinstance(clicked, dict) and clicked.get("clicked"):
+                            time.sleep(0.6)
+                            chip_q = self._try_query(
+                                _GEMINI_CONNECTOR_CHIP_SELECTOR,
+                                limit=5,
+                                include_text=True,
+                                tab_id=tab_id,
+                            )
+                            if chip_q and int(chip_q.get("count", 0)) > 0:
+                                return True, matched_label
+                    except ExtensionClientError:
+                        pass
             time.sleep(0.25)
 
         # Fallback: dismiss any open overlay and restore the clean prompt without trailing `@<query>`.
@@ -545,7 +563,9 @@ class ExtensionClient:
             self.call("page_press", {"key": "Escape", "tab_id": tab_id})
         except ExtensionClientError:
             pass
-        self.call("page_fill", {"selector": composer_selector, "value": prompt, "tab_id": tab_id})
+        restored = self.call("page_fill", {"selector": composer_selector, "value": prompt, "tab_id": tab_id})
+        if not (isinstance(restored, dict) and restored.get("filled")):
+            raise ExtensionClientError(f"Fallback page_fill failed for {composer_selector!r}")
         return False, None
 
     def send_prompt(
@@ -606,18 +626,20 @@ class ExtensionClient:
         # Wait for and fill composer first so any navigation has hydrated before capturing reply baseline.
         matched_composer: str | None = None
         last_err: Exception | None = None
+        # None = connector attachment not requested; True = attached & chip verified; False = fell back to plain prompt.
         connector_attached: bool | None = None
         connector_label: str | None = None
+        normalized_connector = (attach_connector or "").strip().lstrip("@") or None
         fill_deadline = time.monotonic() + (25.0 if url else 12.0)
         while matched_composer is None:
             for selector in composers:
                 try:
-                    if site_key == "gemini" and attach_connector:
+                    if site_key == "gemini" and normalized_connector:
                         connector_attached, connector_label = self._attach_gemini_connector(
                             tab_id=target_tab_id,
                             composer_selector=selector,
                             prompt=prompt,
-                            connector_query=attach_connector,
+                            connector_query=normalized_connector,
                         )
                         matched_composer = selector
                         break

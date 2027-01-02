@@ -415,15 +415,12 @@ def cmd_ext(args: argparse.Namespace) -> None:
 
         if action == "send-prompt":
             prompt = _read_text_arg(args.prompt, use_stdin=args.stdin, label="prompt")
-            attach_connector = (
-                None
-                if args.no_attach_connector
-                else (
-                    args.attach_connector
-                    if args.attach_connector is not None
-                    else ("meta" if args.site == "gemini" else None)
-                )
-            )
+            if args.no_attach_connector:
+                attach_connector = None
+            elif args.attach_connector is not None:
+                attach_connector = args.attach_connector.strip().lstrip("@") or None
+            else:
+                attach_connector = "meta" if args.site == "gemini" else None
             result = client.send_prompt(
                 prompt,
                 url=args.url,
@@ -635,12 +632,13 @@ def main() -> None:
     p_ext_prompt.add_argument("--composer", action="append", default=[], help="Override composer CSS selector (repeatable)")
     p_ext_prompt.add_argument("--send", action="append", default=[], help="Override send-button CSS selector (repeatable)")
     p_ext_prompt.add_argument("--stop", default=None, help="Override stop-streaming HTML regex")
-    p_ext_prompt.add_argument(
+    connector_group = p_ext_prompt.add_mutually_exclusive_group()
+    connector_group.add_argument(
         "--attach-connector",
         default=None,
         help="Optional @-mention connector filter to attach on Gemini Web (defaults to 'meta' for --site gemini).",
     )
-    p_ext_prompt.add_argument(
+    connector_group.add_argument(
         "--no-attach-connector",
         action="store_true",
         help="Disable automatic @-mention connector attachment on Gemini Web.",
