@@ -214,6 +214,122 @@ class ExtensionClientTests(unittest.TestCase):
         self.assertEqual(result["reply"], "Hello from ChatGPT!")
         self.assertEqual(result["url"], "https://chatgpt.com/c/123")
 
+    def test_send_prompt_gemini_attaches_metamcp_connector_and_reports_follow_ups(self) -> None:
+        client = ExtensionClient(self.config, device="arch")
+        calls: list[tuple[str, dict]] = []
+
+        def fake_call(tool_name: str, args: dict | None = None):
+            payload = dict(args or {})
+            calls.append((tool_name, payload))
+            if tool_name == "page_click":
+                return {"clicked": payload["selector"]}
+            if tool_name == "page_fill":
+                return {"filled": payload["selector"]}
+            if tool_name == "page_press":
+                return {"pressed": payload["key"]}
+            if tool_name == "page_query":
+                sel = payload["selector"]
+                if "at-mentions-v2-item" in sel:
+                    return {
+                        "count": 1,
+                        "items": [{"attrs": {"aria-label": "Metamcp Unified"}, "text": "Metamcp Unified"}],
+                    }
+                if "inline-chip" in sel:
+                    return {"count": 1, "items": [{"text": "Metamcp Unified"}]}
+                if "follow-up-button" in sel:
+                    return {"count": 1, "items": [{"text": "Yes"}]}
+                if "Stop response" in sel:
+                    return {"count": 0, "items": []}
+                if "model-response" in sel:
+                    # Baseline before send = 0, then 1 on polls
+                    model_queries = sum(1 for n, p in calls if n == "page_query" and "model-response" in p.get("selector", ""))
+                    if model_queries == 1:
+                        return {"count": 0, "items": []}
+                    return {"count": 1, "items": [{"text": "PING_OK"}]}
+                return {"count": 0, "items": []}
+            if tool_name == "page_title":
+                return {"title": "Gemini Test", "url": "https://gemini.google.com/app/5aac28441516c9db"}
+            return {}
+
+        with patch.object(client, "call", side_effect=fake_call), patch("time.sleep"):
+            result = client.send_prompt(
+                "Reply PING_OK",
+                tab_id=55,
+                site="gemini",
+                attach_connector="meta",
+                wait=True,
+                interval=0.01,
+            )
+
+        self.assertTrue(result["completed"])
+        self.assertTrue(result["connector_attached"])
+        self.assertEqual(result["connector_label"], "Metamcp Unified")
+        self.assertEqual(result["reply"], "PING_OK")
+        self.assertEqual(result["suggested_follow_ups"], ["Yes"])
+        pressed_keys = [p["key"] for n, p in calls if n == "page_press"]
+        self.assertEqual(pressed_keys, ["m", "e", "t", "a"])
+
+    def test_send_prompt_gemini_empty_or_missing_connector_falls_back_to_plain_prompt(self) -> None:
+        client = ExtensionClient(self.config, device="arch")
+        filled_values: list[str] = []
+
+        def fake_call_empty(tool_name: str, args: dict | None = None):
+            payload = dict(args or {})
+            if tool_name == "page_fill":
+                filled_values.append(payload["value"])
+                return {"filled": payload["selector"]}
+            if tool_name == "page_click":
+                return {"clicked": payload["selector"]}
+            if tool_name == "page_query":
+                return {"count": 0, "items": []}
+            if tool_name == "page_title":
+                return {"title": "Gemini", "url": "https://gemini.google.com/app/abc"}
+            return {}
+
+        with patch.object(client, "call", side_effect=fake_call_empty), patch("time.sleep"):
+            result = client.send_prompt(
+                "Plain prompt",
+                tab_id=56,
+                site="gemini",
+                attach_connector="  @  ",
+                wait=False,
+            )
+        self.assertEqual(filled_values, ["Plain prompt"])
+        self.assertNotIn("connector_attached", result)
+
+        # Missing menu / unverified chip falls back to clean plain prompt (connector_attached=False)
+        fallback_fills: list[str] = []
+
+        def fake_call_missing(tool_name: str, args: dict | None = None):
+            payload = dict(args or {})
+            if tool_name == "page_fill":
+                fallback_fills.append(payload["value"])
+                return {"filled": payload["selector"]}
+            if tool_name == "page_press":
+                return {"pressed": payload["key"]}
+            if tool_name == "page_click":
+                return {"clicked": payload["selector"]}
+            if tool_name == "page_query":
+                return {"count": 0, "items": []}
+            if tool_name == "page_title":
+                return {"title": "Gemini", "url": "https://gemini.google.com/app/abc"}
+            return {}
+
+        with (
+            patch.object(client, "call", side_effect=fake_call_missing),
+            patch("time.sleep"),
+            patch("time.monotonic", side_effect=[0.0, 0.0, 1.0, 5.0, 5.0]),
+        ):
+            res_fb = client.send_prompt(
+                "Fallback prompt",
+                tab_id=57,
+                site="gemini",
+                attach_connector="meta",
+                wait=False,
+            )
+        self.assertFalse(res_fb["connector_attached"])
+        self.assertEqual(fallback_fills, ["Fallback prompt\n\n@", "Fallback prompt"])
+
 
 if __name__ == "__main__":
     unittest.main()

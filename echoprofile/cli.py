@@ -415,6 +415,12 @@ def cmd_ext(args: argparse.Namespace) -> None:
 
         if action == "send-prompt":
             prompt = _read_text_arg(args.prompt, use_stdin=args.stdin, label="prompt")
+            if args.no_attach_connector:
+                attach_connector = None
+            elif args.attach_connector is not None:
+                attach_connector = args.attach_connector.strip().lstrip("@") or None
+            else:
+                attach_connector = "meta" if args.site == "gemini" else None
             result = client.send_prompt(
                 prompt,
                 url=args.url,
@@ -424,6 +430,7 @@ def cmd_ext(args: argparse.Namespace) -> None:
                 composer_selectors=args.composer or None,
                 send_selectors=args.send or None,
                 stop_pattern=args.stop,
+                attach_connector=attach_connector,
                 wait=not args.no_wait,
                 timeout=args.timeout,
                 interval=args.interval,
@@ -615,16 +622,27 @@ def main() -> None:
     p_ext_wait.add_argument("--interval", type=float, default=1.0)
     p_ext_wait.set_defaults(func=cmd_ext)
 
-    p_ext_prompt = ext_sub.add_parser("send-prompt", help="Fill and send a prompt to ChatGPT/Claude web and optionally wait for the reply")
+    p_ext_prompt = ext_sub.add_parser("send-prompt", help="Fill and send a prompt to ChatGPT/Claude/Gemini web and optionally wait for the reply")
     p_ext_prompt.add_argument("prompt", nargs="?", default=None, help="Prompt text (or '-' / --stdin)")
     p_ext_prompt.add_argument("--stdin", action="store_true", help="Read prompt from stdin")
     p_ext_prompt.add_argument("--url", default=None, help="Optional project or conversation URL to open first")
     p_ext_prompt.add_argument("--tab-id", type=int, default=None)
     p_ext_prompt.add_argument("--new-tab", action="store_true", help="Open --url in a new tab instead of navigating")
-    p_ext_prompt.add_argument("--site", choices=["chatgpt", "claude"], default="chatgpt")
+    p_ext_prompt.add_argument("--site", choices=["chatgpt", "claude", "gemini"], default="chatgpt")
     p_ext_prompt.add_argument("--composer", action="append", default=[], help="Override composer CSS selector (repeatable)")
     p_ext_prompt.add_argument("--send", action="append", default=[], help="Override send-button CSS selector (repeatable)")
     p_ext_prompt.add_argument("--stop", default=None, help="Override stop-streaming HTML regex")
+    connector_group = p_ext_prompt.add_mutually_exclusive_group()
+    connector_group.add_argument(
+        "--attach-connector",
+        default=None,
+        help="Optional @-mention connector filter to attach on Gemini Web (defaults to 'meta' for --site gemini).",
+    )
+    connector_group.add_argument(
+        "--no-attach-connector",
+        action="store_true",
+        help="Disable automatic @-mention connector attachment on Gemini Web.",
+    )
     p_ext_prompt.add_argument("--no-wait", action="store_true", help="Return immediately after sending without waiting for completion")
     p_ext_prompt.add_argument("--timeout", type=float, default=180.0, help="Seconds to wait for completion (default: 180)")
     p_ext_prompt.add_argument("--interval", type=float, default=1.5, help="Polling interval in seconds (default: 1.5)")
