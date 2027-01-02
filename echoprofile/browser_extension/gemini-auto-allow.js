@@ -34,6 +34,7 @@
   const ALLOW_ONCE_LABEL = "allow once";
   const DENY_LABELS = new Set(["don't allow", "do not allow", "deny", "decline"]);
   const DEFAULT_COOLDOWN_MS = 8000;
+  const DEFAULT_SUMMARY_COOLDOWN_MS = 3000;
   const DEFAULT_POLL_MS = 1500;
   const MAX_HISTORY = 25;
 
@@ -168,7 +169,7 @@
   }
 
   function isEligibleGeminiUrl(href) {
-    if (!href) return true;
+    if (!href) return false;
     try {
       const parsed = new URL(href);
       if (parsed.hostname !== "gemini.google.com") return false;
@@ -182,13 +183,18 @@
   function clickGeminiPermissionPrompt(root, state = {}, win = undefined) {
     const now = typeof state.now === "function" ? state.now() : Date.now();
     const cooldownMs = Number.isFinite(state.cooldownMs) ? state.cooldownMs : DEFAULT_COOLDOWN_MS;
+    const summaryCooldownMs = Number.isFinite(state.summaryCooldownMs)
+      ? state.summaryCooldownMs
+      : DEFAULT_SUMMARY_COOLDOWN_MS;
     const clickedAt = state.clickedAt || new WeakMap();
+    const clickedSummaries = state.clickedSummaries || new Map();
     state.clickedAt = clickedAt;
+    state.clickedSummaries = clickedSummaries;
 
     if (state.enabled === false) {
       return { clicked: false, reason: "disabled" };
     }
-    if (win?.location?.href && !isEligibleGeminiUrl(win.location.href)) {
+    if (win?.location && !isEligibleGeminiUrl(win.location.href || "")) {
       return { clicked: false, reason: "ineligible_url" };
     }
 
@@ -199,15 +205,25 @@
 
     const lastButtonClick = clickedAt.get(action.button);
     const lastContainerClick = clickedAt.get(action.container);
+    const summaryKey = normalizeText(action.summary);
+    const lastSummaryClick = summaryKey ? clickedSummaries.get(summaryKey) : undefined;
     if (
       (lastButtonClick !== undefined && now - lastButtonClick < cooldownMs) ||
-      (lastContainerClick !== undefined && now - lastContainerClick < cooldownMs)
+      (lastContainerClick !== undefined && now - lastContainerClick < cooldownMs) ||
+      (lastSummaryClick !== undefined && now - lastSummaryClick < summaryCooldownMs)
     ) {
       return { clicked: false, reason: "cooldown", choice: action.choice };
     }
 
     clickedAt.set(action.button, now);
     clickedAt.set(action.container, now);
+    if (summaryKey) {
+      clickedSummaries.set(summaryKey, now);
+      if (clickedSummaries.size > MAX_HISTORY) {
+        const oldestKey = clickedSummaries.keys().next().value;
+        if (oldestKey !== undefined) clickedSummaries.delete(oldestKey);
+      }
+    }
     action.button.click();
 
     const record = {

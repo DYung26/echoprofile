@@ -234,14 +234,32 @@ function makeDoc(children = []) {
   assert.equal(alwaysBtn.clicks, 1);
 }
 
-// 5. False-positive protection: ignores connector settings page and unrelated dialogs
+// 5. False-positive protection: ignores empty/non-Gemini URLs, connector settings page, unrelated dialogs, and handles remount summary cooldown
 {
+  assert.equal(mod.isEligibleGeminiUrl(""), false);
+  assert.equal(mod.isEligibleGeminiUrl("about:blank"), false);
+
+  const remountBtn1 = new FakeElement("button", { text: "Always allow" });
+  const remountDoc1 = makeDoc([new FakeElement("remy-confirmation-card-v2", { text: "Let Gemini use shell exec?", children: [remountBtn1] })]);
+  const remountBtn2 = new FakeElement("button", { text: "Always allow" });
+  const remountDoc2 = makeDoc([new FakeElement("remy-confirmation-card-v2", { text: "Let Gemini use shell exec?", children: [remountBtn2] })]);
+  const remountState = { now: () => 10000 };
+  assert.equal(mod.clickGeminiPermissionPrompt(remountDoc1, remountState, { location: { href: "https://gemini.google.com/app/remount" } }).clicked, true);
+  assert.equal(mod.clickGeminiPermissionPrompt(remountDoc2, { ...remountState, now: () => 11500 }, { location: { href: "https://gemini.google.com/app/remount" } }).reason, "cooldown");
+  assert.equal(remountBtn2.clicks, 0);
+  assert.equal(mod.clickGeminiPermissionPrompt(remountDoc2, { ...remountState, now: () => 13500 }, { location: { href: "https://gemini.google.com/app/remount" } }).clicked, true);
+  assert.equal(remountBtn2.clicks, 1);
+
   const alwaysBtn = new FakeElement("button", { text: "Always allow" });
   const card = new FakeElement("remy-confirmation-card-v2", {
     text: "Let Gemini use tool?",
     children: [alwaysBtn],
   });
   const doc = makeDoc([card]);
+  const resBlank = mod.clickGeminiPermissionPrompt(doc, {}, { location: { href: "" } });
+  assert.equal(resBlank.clicked, false);
+  assert.equal(resBlank.reason, "ineligible_url");
+  assert.equal(alwaysBtn.clicks, 0);
   const res = mod.clickGeminiPermissionPrompt(doc, {}, { location: { href: "https://gemini.google.com/customize/connectors/5aeff29d" } });
   assert.equal(res.clicked, false);
   assert.equal(res.reason, "ineligible_url");

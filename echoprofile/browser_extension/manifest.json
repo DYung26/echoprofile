@@ -28,7 +28,8 @@
       "js": [
         "gemini-auto-allow.js"
       ],
-      "run_at": "document_idle"
+      "run_at": "document_idle",
+      "world": "ISOLATED"
     }
   ],
   "options_page": "options.html",
