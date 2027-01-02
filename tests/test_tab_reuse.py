@@ -55,6 +55,9 @@ class TabUrlsTests(unittest.TestCase):
         # Hash-based SPA routes must stay distinct
         self.assertFalse(urls_match(f"{_EXAMPLE}/#/records/1", f"{_EXAMPLE}/#/records/2"))
         self.assertTrue(urls_match(f"{_EXAMPLE}/#/records/1", f"{_EXAMPLE}/#/records/1"))
+        # Scheme must be preserved for generic URLs (HTTP vs HTTPS are distinct)
+        self.assertFalse(urls_match("http://" + "example.com/app", f"{_EXAMPLE}/app"))
+        self.assertTrue(urls_match("http://" + "example.com/app/", "http://" + "example.com/app"))
 
     def test_conversation_id_matching_across_aliases_and_prefixes(self) -> None:
         self.assertEqual(

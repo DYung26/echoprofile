@@ -96,13 +96,14 @@ def blank_home_site(url: str | None) -> str | None:
     return key[0] if key is not None else None
 
 
-def normalize_tab_url(url: str | None) -> tuple[str, str, tuple[tuple[str, str], ...], str]:
-    """Normalize a URL into (canonical_host, canonical_path, sorted_meaningful_query, fragment).
+def normalize_tab_url(url: str | None) -> tuple[str, str, str, tuple[tuple[str, str], ...], str]:
+    """Normalize a URL into (scheme, canonical_host, canonical_path, sorted_meaningful_query, fragment).
 
-    Preserves query key case and blank values for generic URLs, and retains fragments for
-    non-AI generic URLs so hash-based SPA routes (e.g. #/records/1 vs #/records/2) stay distinct.
+    Preserves URL scheme, query key case, and blank values for generic URLs, and retains fragments
+    for non-AI generic URLs so hash-based SPA routes (e.g. #/records/1 vs #/records/2) stay distinct.
     """
     parsed = urlsplit((url or "").strip())
+    scheme = parsed.scheme.lower()
     host = _canonical_host(parsed.netloc)
     path = parsed.path.rstrip("/")
     query_items: list[tuple[str, str]] = []
@@ -113,7 +114,7 @@ def normalize_tab_url(url: str | None) -> tuple[str, str, tuple[tuple[str, str],
         query_items.append((key, value))
     query_items.sort()
     fragment = "" if host in _AI_WEB_HOSTS else parsed.fragment
-    return host, path, tuple(query_items), fragment
+    return scheme, host, path, tuple(query_items), fragment
 
 
 def urls_match(candidate_url: str | None, target_url: str | None) -> bool:
@@ -150,7 +151,7 @@ def find_reusable_tab(
         if not urls_match(tab_url, target_url):
             continue
         cand_norm = normalize_tab_url(tab_url)
-        exact_path = (cand_norm[0], cand_norm[1]) == (target_norm[0], target_norm[1])
+        exact_path = (cand_norm[1], cand_norm[2]) == (target_norm[1], target_norm[2])
         score = (3 if exact_path else 2) + (1 if tab.get("active") else 0)
         matches.append((score, tab))
     if not matches:
