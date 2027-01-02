@@ -9,6 +9,12 @@ _HOST_ALIASES: dict[str, str] = {
     "chat.openai.com": "chatgpt.com",
 }
 
+_AI_WEB_HOSTS = frozenset({
+    "chatgpt.com",
+    "claude.ai",
+    "gemini.google.com",
+})
+
 _TRANSIENT_QUERY_KEYS = frozenset({
     "pli",
     "fbclid",
@@ -21,9 +27,9 @@ _TRANSIENT_QUERY_KEYS = frozenset({
 })
 
 _CHATGPT_CONV_RE = re.compile(r"^(?:/g/[^/]+)?/c/([^/?#]+)")
-_CLAUDE_CONV_RE = re.compile(r"^/chat/([^/?#]+)")
+_CLAUDE_CONV_RE = re.compile(r"^(?:/project/[^/]+)?/chat/([^/?#]+)")
 _GEMINI_CONV_RE = re.compile(r"^(?:/u/\d+)?/app/([^/?#]+)")
-_GEMINI_HOME_RE = re.compile(r"^/u/\d+(?:/app)?$")
+_GEMINI_HOME_RE = re.compile(r"^/u/(\d+)(?:/app)?$")
 
 
 def _canonical_host(netloc: str) -> str:
@@ -63,8 +69,8 @@ def extract_conversation_key(url: str | None) -> tuple[str, str] | None:
     return None
 
 
-def blank_home_site(url: str | None) -> str | None:
-    """Return site key if url is a blank home/new-chat URL for a supported AI web app."""
+def blank_home_key(url: str | None) -> tuple[str, str | None] | None:
+    """Return (site, account_index) for a blank home/new-chat URL, preserving Gemini /u/<n>."""
     if not is_reusable_url(url):
         return None
     parsed = urlsplit((url or "").strip())
@@ -72,27 +78,42 @@ def blank_home_site(url: str | None) -> str | None:
     path = parsed.path.rstrip("/")
 
     if host == "chatgpt.com" and path == "":
-        return "chatgpt"
-    if host == "gemini.google.com" and (path in {"", "/app"} or bool(_GEMINI_HOME_RE.match(path))):
-        return "gemini"
+        return ("chatgpt", None)
+    if host == "gemini.google.com":
+        if path in {"", "/app"}:
+            return ("gemini", "0")
+        m = _GEMINI_HOME_RE.match(path)
+        if m:
+            return ("gemini", m.group(1))
     if host == "claude.ai" and path in {"", "/new"}:
-        return "claude"
+        return ("claude", None)
     return None
 
 
-def normalize_tab_url(url: str | None) -> tuple[str, str, tuple[tuple[str, str], ...]]:
-    """Normalize a URL into (canonical_host, canonical_path, sorted_meaningful_query)."""
+def blank_home_site(url: str | None) -> str | None:
+    """Return site key if url is a blank home/new-chat URL for a supported AI web app."""
+    key = blank_home_key(url)
+    return key[0] if key is not None else None
+
+
+def normalize_tab_url(url: str | None) -> tuple[str, str, tuple[tuple[str, str], ...], str]:
+    """Normalize a URL into (canonical_host, canonical_path, sorted_meaningful_query, fragment).
+
+    Preserves query key case and blank values for generic URLs, and retains fragments for
+    non-AI generic URLs so hash-based SPA routes (e.g. #/records/1 vs #/records/2) stay distinct.
+    """
     parsed = urlsplit((url or "").strip())
     host = _canonical_host(parsed.netloc)
     path = parsed.path.rstrip("/")
     query_items: list[tuple[str, str]] = []
-    for key, value in parse_qsl(parsed.query, keep_blank_values=False):
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
         lower_key = key.lower()
         if lower_key in _TRANSIENT_QUERY_KEYS or lower_key.startswith("utm_"):
             continue
-        query_items.append((lower_key, value))
+        query_items.append((key, value))
     query_items.sort()
-    return host, path, tuple(query_items)
+    fragment = "" if host in _AI_WEB_HOSTS else parsed.fragment
+    return host, path, tuple(query_items), fragment
 
 
 def urls_match(candidate_url: str | None, target_url: str | None) -> bool:
@@ -105,8 +126,8 @@ def urls_match(candidate_url: str | None, target_url: str | None) -> bool:
     if cand_conv is not None or target_conv is not None:
         return cand_conv is not None and cand_conv == target_conv
 
-    cand_home = blank_home_site(candidate_url)
-    target_home = blank_home_site(target_url)
+    cand_home = blank_home_key(candidate_url)
+    target_home = blank_home_key(target_url)
     if cand_home is not None and target_home is not None:
         return cand_home == target_home
 

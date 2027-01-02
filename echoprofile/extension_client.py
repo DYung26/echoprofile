@@ -598,6 +598,34 @@ class ExtensionClient:
             raise ExtensionClientError(f"Fallback page_fill failed for {composer_selector!r}")
         return False, None
 
+    def _composer_has_unsent_draft(self, tab_id: int, composers: list[str]) -> bool:
+        """Return True if any composer in tab_id currently holds unsent non-empty draft text."""
+        for selector in composers:
+            try:
+                queried = self.call(
+                    "page_query",
+                    {
+                        "selector": selector,
+                        "attrs": ["value"],
+                        "limit": 1,
+                        "include_text": True,
+                        "tab_id": tab_id,
+                    },
+                )
+            except ExtensionClientError:
+                continue
+            if not isinstance(queried, dict):
+                continue
+            for item in queried.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                text_val = str(item.get("text") or "").strip()
+                attrs = item.get("attrs") if isinstance(item.get("attrs"), dict) else {}
+                input_val = str(attrs.get("value") or "").strip()
+                if text_val or input_val:
+                    return True
+        return False
+
     def send_prompt(
         self,
         prompt: str,
@@ -648,6 +676,14 @@ class ExtensionClient:
                     reuse_existing=not force_new_tab,
                 )
                 target_tab_id = created.get("id") if isinstance(created, dict) else target_tab_id
+                if (
+                    isinstance(created, dict)
+                    and created.get("reused")
+                    and target_tab_id is not None
+                    and self._composer_has_unsent_draft(target_tab_id, composers)
+                ):
+                    fresh = self.open_or_reuse_tab(url, active=True, reuse_existing=False)
+                    target_tab_id = fresh.get("id") if isinstance(fresh, dict) else target_tab_id
             else:
                 nav = self.call("navigate", {"url": url, "tab_id": target_tab_id})
                 if isinstance(nav, dict) and nav.get("tabId") is not None:
