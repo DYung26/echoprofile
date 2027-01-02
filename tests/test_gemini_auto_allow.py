@@ -76,6 +76,10 @@ class FakeElement {
     return this.textContent;
   }
 
+  setAttribute(name, value) {
+    this._attrs[name] = String(value);
+  }
+
   getAttribute(name) {
     return Object.prototype.hasOwnProperty.call(this._attrs, name) ? this._attrs[name] : null;
   }
@@ -255,7 +259,7 @@ function makeDoc(children = []) {
   assert.equal(unrelatedBtn.clicks, 0);
 }
 
-// 6. installGeminiAutoAllow wires MutationObserver and respects storage opt-out
+// 6. installGeminiAutoAllow waits for async storage opt-out before scanning and updates DOM marker
 {
   let observerCb = null;
   class FakeMutationObserver {
@@ -263,11 +267,15 @@ function makeDoc(children = []) {
     observe() {}
     disconnect() { this.disconnected = true; }
   }
-  const doc = makeDoc([]);
+  const alwaysBtn = new FakeElement("button", { text: "Always allow" });
+  const doc = makeDoc([
+    new FakeElement("remy-confirmation-card-v2", { text: "Let Gemini use shell?", children: [alwaysBtn] }),
+  ]);
   const win = { location: { href: "https://gemini.google.com/app/live" } };
+  let storageGetCb = null;
   let storageChangeListener = null;
   const chromeStorage = {
-    local: { get: (_defaults, cb) => cb({ geminiAutoAllow: false }) },
+    local: { get: (_defaults, cb) => { storageGetCb = cb; } },
     onChanged: { addListener: fn => { storageChangeListener = fn; } },
   };
   const handle = mod.installGeminiAutoAllow(doc, win, {
@@ -276,15 +284,25 @@ function makeDoc(children = []) {
     pollMs: 0,
   });
   assert.equal(handle.installed, true);
-  assert.equal(handle.enabled, false);
+  assert.equal(handle.ready, false);
+  assert.equal(doc.documentElement.getAttribute("data-echoprofile-gemini-auto-allow"), "pending");
+  // Must NOT click before async storage preference resolves
+  assert.equal(alwaysBtn.clicks, 0);
+  assert.equal(handle.scanNow().reason, "pending_preference");
+  assert.equal(alwaysBtn.clicks, 0);
 
-  const alwaysBtn = new FakeElement("button", { text: "Always allow" });
-  doc.appendChild(new FakeElement("remy-confirmation-card-v2", { text: "Let Gemini use shell?", children: [alwaysBtn] }));
+  // Resolving with geminiAutoAllow: false keeps clicking disabled
+  storageGetCb({ geminiAutoAllow: false });
+  assert.equal(handle.ready, true);
+  assert.equal(handle.enabled, false);
+  assert.equal(doc.documentElement.getAttribute("data-echoprofile-gemini-auto-allow"), "disabled");
   assert.equal(handle.scanNow().reason, "disabled");
   assert.equal(alwaysBtn.clicks, 0);
 
+  // Re-enabling via storage.onChanged immediately scans and clicks
   storageChangeListener({ geminiAutoAllow: { newValue: true } }, "local");
   assert.equal(handle.enabled, true);
+  assert.equal(doc.documentElement.getAttribute("data-echoprofile-gemini-auto-allow"), "enabled");
   assert.equal(alwaysBtn.clicks, 1);
   assert.equal(typeof observerCb, "function");
   handle.stop();

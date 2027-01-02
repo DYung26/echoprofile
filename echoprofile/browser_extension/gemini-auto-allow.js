@@ -227,6 +227,14 @@
     return { clicked: true, ...record };
   }
 
+  function setAutoAllowDomMarker(doc, value) {
+    try {
+      doc?.documentElement?.setAttribute?.("data-echoprofile-gemini-auto-allow", value);
+    } catch {
+      // Ignore marker errors on synthetic documents without setAttribute.
+    }
+  }
+
   function installGeminiAutoAllow(doc = globalThis.document, win = globalThis.window, options = {}) {
     if (!doc || !win) return null;
     if (win.__echoprofileGeminiAutoAllow?.installed) {
@@ -234,9 +242,13 @@
       return win.__echoprofileGeminiAutoAllow;
     }
 
+    const chromeStorage = options.chromeStorage || globalThis.chrome?.storage;
+    const hasAsyncStorage = Boolean(chromeStorage?.local?.get);
+
     const state = {
       installed: true,
-      enabled: true,
+      ready: !hasAsyncStorage,
+      enabled: !hasAsyncStorage,
       clicks: 0,
       history: [],
       lastClicked: null,
@@ -245,6 +257,9 @@
       cooldownMs: options.cooldownMs ?? DEFAULT_COOLDOWN_MS,
       pollMs: options.pollMs ?? DEFAULT_POLL_MS,
       scanNow: () => {
+        if (!state.ready) {
+          return { clicked: false, reason: "pending_preference" };
+        }
         const result = clickGeminiPermissionPrompt(doc, state, win);
         if (result.clicked) {
           console.info(
@@ -261,8 +276,11 @@
       },
     };
 
+    setAutoAllowDomMarker(doc, state.ready ? (state.enabled ? "enabled" : "disabled") : "pending");
+
     let debounceTimer = null;
     const scheduleScan = () => {
+      if (!state.ready || !state.enabled) return;
       if (debounceTimer !== null) return;
       debounceTimer = setTimeout(() => {
         debounceTimer = null;
@@ -285,26 +303,32 @@
     const pollTimer =
       state.pollMs > 0
         ? setInterval(() => {
-            state.scanNow();
+            if (state.ready && state.enabled) state.scanNow();
           }, state.pollMs)
         : null;
 
-    const chromeStorage = options.chromeStorage || globalThis.chrome?.storage;
-    if (chromeStorage?.local?.get) {
+    if (hasAsyncStorage) {
       try {
         chromeStorage.local.get({ geminiAutoAllow: true }, values => {
+          state.ready = true;
           state.enabled = values?.geminiAutoAllow !== false;
+          setAutoAllowDomMarker(doc, state.enabled ? "enabled" : "disabled");
           if (state.enabled) state.scanNow();
         });
       } catch {
-        // Ignore storage read errors in non-extension contexts.
+        // If reading storage fails synchronously, fall back to enabled.
+        state.ready = true;
+        state.enabled = true;
+        setAutoAllowDomMarker(doc, "enabled");
       }
     }
     if (chromeStorage?.onChanged?.addListener) {
       try {
         chromeStorage.onChanged.addListener((changes, area) => {
           if (area === "local" && changes.geminiAutoAllow) {
+            state.ready = true;
             state.enabled = changes.geminiAutoAllow.newValue !== false;
+            setAutoAllowDomMarker(doc, state.enabled ? "enabled" : "disabled");
             if (state.enabled) state.scanNow();
           }
         });
@@ -314,7 +338,9 @@
     }
 
     win.__echoprofileGeminiAutoAllow = state;
-    state.scanNow();
+    if (state.ready && state.enabled) {
+      state.scanNow();
+    }
     return state;
   }
 
