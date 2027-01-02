@@ -697,7 +697,6 @@ class ExtensionClient:
         send_selectors: list[str] | None = None,
         stop_pattern: str | None = None,
         attach_connector: str | None = None,
-        auto_allow_permissions: bool = True,
         wait: bool = True,
         timeout: float = 180.0,
         interval: float = 1.5,
@@ -811,7 +810,7 @@ class ExtensionClient:
             stable_ticks = 0
             while time.monotonic() < deadline:
                 time.sleep(interval)
-                if site_key == "gemini" and auto_allow_permissions:
+                if site_key == "gemini":
                     try:
                         self.auto_allow_gemini_permissions(tab_id=target_tab_id)
                     except ExtensionClientError:
