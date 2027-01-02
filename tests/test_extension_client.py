@@ -214,6 +214,61 @@ class ExtensionClientTests(unittest.TestCase):
         self.assertEqual(result["reply"], "Hello from ChatGPT!")
         self.assertEqual(result["url"], "https://chatgpt.com/c/123")
 
+    def test_send_prompt_gemini_attaches_metamcp_connector_and_reports_follow_ups(self) -> None:
+        client = ExtensionClient(self.config, device="arch")
+        calls: list[tuple[str, dict]] = []
+
+        def fake_call(tool_name: str, args: dict | None = None):
+            payload = dict(args or {})
+            calls.append((tool_name, payload))
+            if tool_name == "page_click":
+                return {"clicked": payload["selector"]}
+            if tool_name == "page_fill":
+                return {"filled": payload["selector"]}
+            if tool_name == "page_press":
+                return {"pressed": payload["key"]}
+            if tool_name == "page_query":
+                sel = payload["selector"]
+                if "at-mentions-v2-item" in sel:
+                    return {
+                        "count": 1,
+                        "items": [{"attrs": {"aria-label": "Metamcp Unified"}, "text": "Metamcp Unified"}],
+                    }
+                if "inline-chip" in sel:
+                    return {"count": 1, "items": [{"text": "Metamcp Unified"}]}
+                if "follow-up-button" in sel:
+                    return {"count": 1, "items": [{"text": "Yes"}]}
+                if "Stop response" in sel:
+                    return {"count": 0, "items": []}
+                if "model-response" in sel:
+                    # Baseline before send = 0, then 1 on polls
+                    model_queries = sum(1 for n, p in calls if n == "page_query" and "model-response" in p.get("selector", ""))
+                    if model_queries == 1:
+                        return {"count": 0, "items": []}
+                    return {"count": 1, "items": [{"text": "PING_OK"}]}
+                return {"count": 0, "items": []}
+            if tool_name == "page_title":
+                return {"title": "Gemini Test", "url": "https://gemini.google.com/app/5aac28441516c9db"}
+            return {}
+
+        with patch.object(client, "call", side_effect=fake_call), patch("time.sleep"):
+            result = client.send_prompt(
+                "Reply PING_OK",
+                tab_id=55,
+                site="gemini",
+                attach_connector="meta",
+                wait=True,
+                interval=0.01,
+            )
+
+        self.assertTrue(result["completed"])
+        self.assertTrue(result["connector_attached"])
+        self.assertEqual(result["connector_label"], "Metamcp Unified")
+        self.assertEqual(result["reply"], "PING_OK")
+        self.assertEqual(result["suggested_follow_ups"], ["Yes"])
+        pressed_keys = [p["key"] for n, p in calls if n == "page_press"]
+        self.assertEqual(pressed_keys, ["m", "e", "t", "a"])
+
 
 if __name__ == "__main__":
     unittest.main()

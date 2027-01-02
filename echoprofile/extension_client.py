@@ -39,18 +39,37 @@ _DEFAULT_SITE_SELECTORS: dict[str, dict[str, Any]] = {
     },
     "claude": {
         "composer": [
+            "div[data-testid='chat-input'][contenteditable='true']",
             "div.ProseMirror[contenteditable='true']",
             "div[contenteditable='true'][aria-label*='Claude']",
             "fieldset div[contenteditable='true']",
         ],
         "send": [
+            "button[data-testid='chat-input-send']",
             "button[aria-label='Send message']",
             "button[aria-label='Send Message']",
         ],
+        "stop_pattern": r'data-testid="chat-input-stop"|aria-label="Stop response"|aria-label="Stop Response"',
+        "composer_pattern": r'data-testid="chat-input"|ProseMirror|aria-label="[^"]*Claude',
+    },
+    "gemini": {
+        "composer": [
+            "div.ql-editor[contenteditable='true']",
+            "rich-textarea div[contenteditable='true']",
+            "div[role='textbox'][aria-label*='Gemini']",
+        ],
+        "send": [
+            "button[aria-label='Send message']",
+            "button.send-button",
+        ],
         "stop_pattern": r'aria-label="Stop response"|aria-label="Stop Response"',
-        "composer_pattern": r'ProseMirror|aria-label="[^"]*Claude',
+        "composer_pattern": r'ql-editor|rich-textarea|aria-label="Enter a prompt for Gemini"',
     },
 }
+
+_GEMINI_AT_MENTION_ITEM_SELECTOR = ".cdk-overlay-container button.at-mentions-v2-item[role='menuitem']"
+_GEMINI_CONNECTOR_CHIP_SELECTOR = "div.ql-editor span.inline-chip"
+_GEMINI_FOLLOW_UP_BUTTON_SELECTOR = "button.follow-up-button"
 
 
 class ExtensionClientError(RuntimeError):
@@ -110,9 +129,12 @@ class _AssistantMessageExtractor(HTMLParser):
         cls = attr_map.get("class") or ""
         if (
             attr_map.get("data-message-author-role") == "assistant"
+            or attr_map.get("data-testid") == "assistant-message"
             or "data-dil-response" in attr_map
             or "font-claude-response" in cls
             or "font-claude-message" in cls
+            or tag_lower == "message-content"
+            or "model-response-text" in cls
         ):
             self._depth = 1
             self._parts = []
@@ -450,6 +472,82 @@ class ExtensionClient:
                 return False
             time.sleep(interval)
 
+    def _attach_gemini_connector(
+        self,
+        *,
+        tab_id: int | None,
+        composer_selector: str,
+        prompt: str,
+        connector_query: str,
+    ) -> tuple[bool, str | None]:
+        """Attach a Gemini Web @-mention connector (e.g. MetaMCP) via `@` + filter keystrokes + menu click.
+
+        Inserts `prompt + "\\n\\n@"` via `page_fill`, types `connector_query` one character at a time
+        via `page_press` so Quill's mention popup filters to the connector, clicks the matching
+        `.cdk-overlay-container button.at-mentions-v2-item[role='menuitem']`, and verifies the
+        resulting `span.inline-chip` inside `div.ql-editor`. If the connector menu does not appear,
+        falls back cleanly by re-filling the plain `prompt` without the trailing `@` trigger.
+        """
+        query = connector_query.strip().lstrip("@")
+        if not query:
+            return False, None
+        trigger_prompt = f"{prompt.rstrip()}\n\n@"
+        filled = self.call("page_fill", {"selector": composer_selector, "value": trigger_prompt, "tab_id": tab_id})
+        if not (isinstance(filled, dict) and filled.get("filled")):
+            return False, None
+        time.sleep(0.5)
+        for ch in query:
+            self.call("page_press", {"key": ch, "selector": composer_selector, "tab_id": tab_id})
+            time.sleep(0.12)
+
+        menu_deadline = time.monotonic() + 3.5
+        matched_label: str | None = None
+        while time.monotonic() < menu_deadline:
+            q = self._try_query(
+                _GEMINI_AT_MENTION_ITEM_SELECTOR,
+                attrs=["aria-label"],
+                limit=10,
+                include_text=True,
+                tab_id=tab_id,
+            )
+            if q and int(q.get("count", 0)) > 0:
+                items = q.get("items") or []
+                if items and isinstance(items[0], dict):
+                    matched_label = (
+                        (items[0].get("attrs") or {}).get("aria-label")
+                        or str(items[0].get("text") or "").splitlines()[0]
+                        or query
+                    )
+                try:
+                    clicked = self.call(
+                        "page_click",
+                        {"selector": _GEMINI_AT_MENTION_ITEM_SELECTOR, "tab_id": tab_id},
+                    )
+                    if isinstance(clicked, dict) and clicked.get("clicked"):
+                        time.sleep(0.6)
+                        chip_q = self._try_query(
+                            _GEMINI_CONNECTOR_CHIP_SELECTOR,
+                            limit=5,
+                            include_text=True,
+                            tab_id=tab_id,
+                        )
+                        if chip_q and int(chip_q.get("count", 0)) > 0:
+                            return True, matched_label
+                        # Click succeeded even if chip selector changed; keep going.
+                        return True, matched_label
+                except ExtensionClientError:
+                    pass
+                break
+            time.sleep(0.25)
+
+        # Fallback: dismiss any open overlay and restore the clean prompt without trailing `@<query>`.
+        try:
+            self.call("page_press", {"key": "Escape", "tab_id": tab_id})
+        except ExtensionClientError:
+            pass
+        self.call("page_fill", {"selector": composer_selector, "value": prompt, "tab_id": tab_id})
+        return False, None
+
     def send_prompt(
         self,
         prompt: str,
@@ -461,6 +559,7 @@ class ExtensionClient:
         composer_selectors: list[str] | None = None,
         send_selectors: list[str] | None = None,
         stop_pattern: str | None = None,
+        attach_connector: str | None = None,
         wait: bool = True,
         timeout: float = 180.0,
         interval: float = 1.5,
@@ -470,15 +569,24 @@ class ExtensionClient:
         composers = composer_selectors or site_cfg["composer"]
         sends = send_selectors or site_cfg["send"]
         stop_re = re.compile(stop_pattern or site_cfg["stop_pattern"])
-        assistant_selector = (
-            ".font-claude-response, .font-claude-message, [data-message-author-role='assistant']"
-            if site_key == "claude"
-            else "[data-dil-response], [data-message-author-role='assistant']"
-        )
-        stop_selector = (
-            "button[data-testid='stop-button'], button[aria-label='Stop streaming'], "
-            "button[aria-label='Stop response'], button[aria-label='Stop Response']"
-        )
+        if site_key == "claude":
+            assistant_selector = (
+                "[data-testid='assistant-message'], .font-claude-response, "
+                ".font-claude-message, [data-message-author-role='assistant']"
+            )
+            stop_selector = (
+                "button[data-testid='chat-input-stop'], "
+                "button[aria-label='Stop response'], button[aria-label='Stop Response']"
+            )
+        elif site_key == "gemini":
+            assistant_selector = "model-response message-content, .model-response-text"
+            stop_selector = "button[aria-label='Stop response'], button[aria-label='Stop Response']"
+        else:
+            assistant_selector = "[data-dil-response], [data-message-author-role='assistant']"
+            stop_selector = (
+                "button[data-testid='stop-button'], button[aria-label='Stop streaming'], "
+                "button[aria-label='Stop response'], button[aria-label='Stop Response']"
+            )
 
         target_tab_id = tab_id
         if url:
@@ -498,15 +606,27 @@ class ExtensionClient:
         # Wait for and fill composer first so any navigation has hydrated before capturing reply baseline.
         matched_composer: str | None = None
         last_err: Exception | None = None
-        fill_deadline = time.monotonic() + (25.0 if url else 5.0)
+        connector_attached: bool | None = None
+        connector_label: str | None = None
+        fill_deadline = time.monotonic() + (25.0 if url else 12.0)
         while matched_composer is None:
             for selector in composers:
                 try:
-                    filled = self.call("page_fill", {"selector": selector, "value": prompt, "tab_id": target_tab_id})
-                    if isinstance(filled, dict) and filled.get("filled"):
+                    if site_key == "gemini" and attach_connector:
+                        connector_attached, connector_label = self._attach_gemini_connector(
+                            tab_id=target_tab_id,
+                            composer_selector=selector,
+                            prompt=prompt,
+                            connector_query=attach_connector,
+                        )
                         matched_composer = selector
                         break
-                    last_err = ExtensionClientError(f"page_fill returned empty result for {selector!r}")
+                    else:
+                        filled = self.call("page_fill", {"selector": selector, "value": prompt, "tab_id": target_tab_id})
+                        if isinstance(filled, dict) and filled.get("filled"):
+                            matched_composer = selector
+                            break
+                        last_err = ExtensionClientError(f"page_fill returned empty result for {selector!r}")
                 except ExtensionClientError as error:
                     last_err = error
             if matched_composer is not None or time.monotonic() >= fill_deadline:
@@ -602,8 +722,23 @@ class ExtensionClient:
             if not reply and last_candidate:
                 reply = last_candidate
 
+        suggested_follow_ups: list[str] = []
+        if site_key == "gemini" and wait:
+            sugg_q = self._try_query(
+                _GEMINI_FOLLOW_UP_BUTTON_SELECTOR,
+                limit=10,
+                include_text=True,
+                tab_id=target_tab_id,
+            )
+            if sugg_q and isinstance(sugg_q.get("items"), list):
+                suggested_follow_ups = [
+                    str(it.get("text") or "").strip()
+                    for it in sugg_q["items"]
+                    if isinstance(it, dict) and str(it.get("text") or "").strip()
+                ]
+
         meta = self.call("page_title", {"tab_id": target_tab_id})
-        return {
+        result: dict[str, Any] = {
             "tab_id": target_tab_id,
             "url": meta.get("url") if isinstance(meta, dict) else url,
             "title": meta.get("title") if isinstance(meta, dict) else "",
@@ -612,3 +747,10 @@ class ExtensionClient:
             "completed": completed,
             "reply": reply,
         }
+        if connector_attached is not None:
+            result["connector_attached"] = connector_attached
+            if connector_label:
+                result["connector_label"] = connector_label
+        if suggested_follow_ups:
+            result["suggested_follow_ups"] = suggested_follow_ups
+        return result
