@@ -16,6 +16,7 @@ import httpx
 from echoprofile.config import Config, load_config
 from echoprofile.mcp_server import ACTION_MAP, PROTOCOL_VERSION
 from echoprofile.routing import resolve_base_url, resolve_mcp_http_url
+from echoprofile.tab_urls import find_reusable_tab, is_reusable_url
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _PLAYBOOKS_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "maestro" / "browser-playbooks.json"
@@ -361,6 +362,35 @@ class ExtensionClient:
             return self._call_local_action(action, payload_builder(args))
         return self._call_remote_mcp(tool_name, args)
 
+    def open_or_reuse_tab(
+        self,
+        url: str = "about:blank",
+        *,
+        active: bool = True,
+        reuse_existing: bool = True,
+    ) -> dict[str, Any]:
+        """Open url in a tab, reusing and focusing an existing matching tab when available."""
+        if reuse_existing and is_reusable_url(url):
+            tabs = self.call("tabs_list")
+            if isinstance(tabs, list):
+                matched = find_reusable_tab(tabs, url)
+                if matched is not None and matched.get("id") is not None:
+                    tab_id = int(matched["id"])
+                    if active:
+                        self.call("activate_tab", {"tab_id": tab_id})
+                    return {
+                        "id": tab_id,
+                        "url": matched.get("url") or url,
+                        "reused": True,
+                    }
+        payload: dict[str, Any] = {"url": url, "active": active}
+        if not reuse_existing:
+            payload["reuse_existing"] = False
+        created = self.call("new_tab", payload)
+        if isinstance(created, dict):
+            return {**created, "reused": bool(created.get("reused", False))}
+        return {"url": url, "reused": False}
+
     def screenshot_bytes(
         self,
         *,
@@ -588,6 +618,34 @@ class ExtensionClient:
             raise ExtensionClientError(f"Fallback page_fill failed for {composer_selector!r}")
         return False, None
 
+    def _composer_has_unsent_draft(self, tab_id: int, composers: list[str]) -> bool:
+        """Return True if any composer in tab_id currently holds unsent non-empty draft text."""
+        for selector in composers:
+            try:
+                queried = self.call(
+                    "page_query",
+                    {
+                        "selector": selector,
+                        "attrs": ["value"],
+                        "limit": 1,
+                        "include_text": True,
+                        "tab_id": tab_id,
+                    },
+                )
+            except ExtensionClientError:
+                continue
+            if not isinstance(queried, dict):
+                continue
+            for item in queried.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                text_val = str(item.get("text") or "").strip()
+                attrs = item.get("attrs") if isinstance(item.get("attrs"), dict) else {}
+                input_val = str(attrs.get("value") or "").strip()
+                if text_val or input_val:
+                    return True
+        return False
+
     @staticmethod
     def _pick_permission_choice(items: list[Any]) -> str | None:
         available: set[str] = set()
@@ -692,6 +750,7 @@ class ExtensionClient:
         url: str | None = None,
         tab_id: int | None = None,
         new_tab: bool = False,
+        force_new_tab: bool = False,
         site: str = "chatgpt",
         composer_selectors: list[str] | None = None,
         send_selectors: list[str] | None = None,
@@ -728,8 +787,20 @@ class ExtensionClient:
         target_tab_id = tab_id
         if url:
             if new_tab:
-                created = self.call("new_tab", {"url": url, "active": True})
+                created = self.open_or_reuse_tab(
+                    url,
+                    active=True,
+                    reuse_existing=not force_new_tab,
+                )
                 target_tab_id = created.get("id") if isinstance(created, dict) else target_tab_id
+                if (
+                    isinstance(created, dict)
+                    and created.get("reused")
+                    and target_tab_id is not None
+                    and self._composer_has_unsent_draft(target_tab_id, composers)
+                ):
+                    fresh = self.open_or_reuse_tab(url, active=True, reuse_existing=False)
+                    target_tab_id = fresh.get("id") if isinstance(fresh, dict) else target_tab_id
             else:
                 nav = self.call("navigate", {"url": url, "tab_id": target_tab_id})
                 if isinstance(nav, dict) and nav.get("tabId") is not None:
