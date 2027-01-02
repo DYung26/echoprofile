@@ -20,6 +20,37 @@ function send(message) {
   socket.send(JSON.stringify(message));
 }
 
+function isGeminiAppUrl(url) {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && parsed.hostname === "gemini.google.com" && !parsed.pathname.startsWith("/customize/connectors");
+  } catch {
+    return false;
+  }
+}
+
+async function injectGeminiAutoAllow(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!isGeminiAppUrl(tab?.url)) return;
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "ISOLATED",
+      files: ["gemini-auto-allow.js"],
+    });
+  } catch (error) {
+    // Tabs may close, navigate, or be on restricted pages while injecting.
+    console.debug("EchoProfile Gemini auto-allow injection skipped", tabId, String(error?.message || error));
+  }
+}
+
+function watchGeminiTabs() {
+  chrome.tabs.query({ url: ["https://gemini.google.com/*"] })
+    .then(tabs => Promise.all(tabs.map(tab => injectGeminiAutoAllow(tab.id))))
+    .catch(error => console.debug("EchoProfile could not enumerate Gemini tabs", error));
+}
+
 async function connect() {
   if (connecting || (socket && [WebSocket.CONNECTING, WebSocket.OPEN].includes(socket.readyState))) return;
   connecting = true;
@@ -327,10 +358,16 @@ async function execute(action, payload) {
   }
 }
 
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if ((changeInfo.status === "complete" || changeInfo.url) && isGeminiAppUrl(changeInfo.url || tab?.url)) {
+    injectGeminiAutoAllow(tabId);
+  }
+});
+chrome.tabs.onActivated.addListener(({ tabId }) => { injectGeminiAutoAllow(tabId); });
 chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === RECONNECT_ALARM) connect(); });
-chrome.runtime.onInstalled.addListener(() => connect());
+chrome.runtime.onInstalled.addListener(() => { connect(); watchGeminiTabs(); });
 chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());
-chrome.runtime.onStartup.addListener(() => connect());
+chrome.runtime.onStartup.addListener(() => { connect(); watchGeminiTabs(); });
 chrome.runtime.onMessage.addListener((message, _sender, reply) => {
   if (message?.type === "echoprofile.reconnect") {
     const previous = socket;
@@ -341,3 +378,4 @@ chrome.runtime.onMessage.addListener((message, _sender, reply) => {
   }
 });
 connect();
+watchGeminiTabs();

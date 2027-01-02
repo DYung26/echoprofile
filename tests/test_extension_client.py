@@ -330,6 +330,83 @@ class ExtensionClientTests(unittest.TestCase):
         self.assertFalse(res_fb["connector_attached"])
         self.assertEqual(fallback_fills, ["Fallback prompt\n\n@", "Fallback prompt"])
 
+    def test_auto_allow_gemini_permissions_prefers_always_allow(self) -> None:
+        client = ExtensionClient(self.config, device="arch")
+        calls: list[tuple[str, dict]] = []
+
+        def fake_call(tool_name: str, args: dict | None = None):
+            payload = dict(args or {})
+            calls.append((tool_name, payload))
+            if tool_name == "page_query" and "button:not(" not in payload["selector"]:
+                return {
+                    "count": 1,
+                    "items": [
+                        {"tag": "remy-confirmation-card-v2", "text": "Let Gemini use shell arch shell exec?"},
+                    ],
+                }
+            if tool_name == "page_query":
+                return {
+                    "count": 3,
+                    "items": [
+                        {"tag": "button", "text": "Don't allow", "attrs": {"aria-disabled": "false"}},
+                        {"tag": "button", "text": "Allow once", "attrs": {"aria-disabled": "false"}},
+                        {"tag": "button", "text": "Always allow", "attrs": {"aria-disabled": "false"}},
+                    ],
+                }
+            if tool_name == "page_click":
+                return {"clicked": payload["selector"], "text": payload["text"]}
+            return {}
+
+        with patch.object(client, "call", side_effect=fake_call):
+            result = client.auto_allow_gemini_permissions(tab_id=77)
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result["clicked"], "Always allow")
+        click_calls = [payload for name, payload in calls if name == "page_click"]
+        self.assertEqual(len(click_calls), 1)
+        self.assertEqual(click_calls[0]["text"], "Always allow")
+        self.assertIn(":not([disabled])", click_calls[0]["selector"])
+
+    def test_auto_allow_gemini_permissions_falls_back_to_allow_once(self) -> None:
+        client = ExtensionClient(self.config, device="arch")
+
+        def fake_call(tool_name: str, args: dict | None = None):
+            payload = dict(args or {})
+            if tool_name == "page_query" and "button:not(" not in payload["selector"]:
+                return {
+                    "count": 1,
+                    "items": [{"tag": "remy-confirmation-card-v2", "text": "Let Gemini use tool?"}],
+                }
+            if tool_name == "page_query":
+                return {
+                    "count": 2,
+                    "items": [
+                        {"tag": "button", "text": "Always allow", "attrs": {"disabled": "true", "aria-disabled": "true"}},
+                        {"tag": "button", "text": "Allow once", "attrs": {"aria-disabled": "false"}},
+                    ],
+                }
+            if tool_name == "page_click":
+                return {"clicked": payload["selector"], "text": payload["text"]}
+            return {}
+
+        with patch.object(client, "call", side_effect=fake_call):
+            result = client.auto_allow_gemini_permissions(tab_id=78)
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result["clicked"], "Allow once")
+
+    def test_auto_allow_gemini_permissions_ignores_unrelated_dialogs(self) -> None:
+        client = ExtensionClient(self.config, device="arch")
+        with patch.object(
+            client,
+            "call",
+            return_value={"count": 1, "items": [{"tag": "div", "text": "General settings dialog"}]},
+        ) as mock_call:
+            result = client.auto_allow_gemini_permissions(tab_id=79)
+
+        self.assertIsNone(result)
+        self.assertEqual(mock_call.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

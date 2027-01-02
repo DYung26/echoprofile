@@ -70,6 +70,24 @@ _DEFAULT_SITE_SELECTORS: dict[str, dict[str, Any]] = {
 _GEMINI_AT_MENTION_ITEM_SELECTOR = ".cdk-overlay-container button.at-mentions-v2-item[role='menuitem']"
 _GEMINI_CONNECTOR_CHIP_SELECTOR = "div.ql-editor span.inline-chip"
 _GEMINI_FOLLOW_UP_BUTTON_SELECTOR = "button.follow-up-button"
+_GEMINI_PERMISSION_CONTAINER_SELECTOR = (
+    "remy-confirmation-card-v2, remy-confirmation-card, "
+    "gem-banner.remy-confirmation-card-v2, "
+    "[role='dialog'], [role='alertdialog'], mat-dialog-container, .mat-mdc-dialog-container"
+)
+_GEMINI_PERMISSION_ENABLED_BUTTON_SELECTOR = (
+    "remy-confirmation-card-v2 button:not([disabled]):not([aria-disabled='true']):not(.mat-mdc-button-disabled), "
+    "remy-confirmation-card button:not([disabled]):not([aria-disabled='true']):not(.mat-mdc-button-disabled), "
+    "gem-banner.remy-confirmation-card-v2 button:not([disabled]):not([aria-disabled='true']):not(.mat-mdc-button-disabled), "
+    "[role='dialog'] button:not([disabled]):not([aria-disabled='true']):not(.mat-mdc-button-disabled), "
+    "[role='alertdialog'] button:not([disabled]):not([aria-disabled='true']):not(.mat-mdc-button-disabled), "
+    "mat-dialog-container button:not([disabled]):not([aria-disabled='true']):not(.mat-mdc-button-disabled), "
+    ".mat-mdc-dialog-container button:not([disabled]):not([aria-disabled='true']):not(.mat-mdc-button-disabled)"
+)
+_GEMINI_PERMISSION_CONTEXT_RE = re.compile(
+    r"\blet gemini (?:use|take action|access|run)\b|\breview permissions\b|\bwithout asking again\b|\bdon't allow\b",
+    re.IGNORECASE,
+)
 
 
 class ExtensionClientError(RuntimeError):
@@ -568,6 +586,66 @@ class ExtensionClient:
             raise ExtensionClientError(f"Fallback page_fill failed for {composer_selector!r}")
         return False, None
 
+    def auto_allow_gemini_permissions(self, *, tab_id: int | None = None) -> dict[str, Any] | None:
+        """Click an active Gemini Web tool-permission prompt, preferring Always allow over Allow once."""
+        containers = self._try_query(
+            _GEMINI_PERMISSION_CONTAINER_SELECTOR,
+            limit=20,
+            include_text=True,
+            tail=True,
+            tab_id=tab_id,
+        )
+        if not containers or int(containers.get("count", 0)) == 0:
+            return None
+        items = containers.get("items") or []
+        has_context = any(
+            str(it.get("tag") or "").lower() in {"remy-confirmation-card-v2", "remy-confirmation-card"}
+            or bool(_GEMINI_PERMISSION_CONTEXT_RE.search(str(it.get("text") or "")))
+            for it in items
+            if isinstance(it, dict)
+        )
+        if not has_context:
+            return None
+
+        buttons = self._try_query(
+            _GEMINI_PERMISSION_ENABLED_BUTTON_SELECTOR,
+            attrs=["aria-label", "disabled", "aria-disabled", "class"],
+            limit=50,
+            include_text=True,
+            tail=True,
+            tab_id=tab_id,
+        )
+        if not buttons or int(buttons.get("count", 0)) == 0:
+            return None
+
+        available: set[str] = set()
+        for item in buttons.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            attrs = item.get("attrs") or {}
+            if attrs.get("disabled") is not None or str(attrs.get("aria-disabled") or "").lower() == "true":
+                continue
+            if "mat-mdc-button-disabled" in str(attrs.get("class") or "").split():
+                continue
+            raw_label = str(item.get("text") or attrs.get("aria-label") or "")
+            label = " ".join(raw_label.split()).lower()
+            if label in {"always allow", "allow once"}:
+                available.add(label)
+
+        choice = "Always allow" if "always allow" in available else "Allow once" if "allow once" in available else None
+        if not choice:
+            return None
+
+        clicked = self.call(
+            "page_click",
+            {
+                "selector": _GEMINI_PERMISSION_ENABLED_BUTTON_SELECTOR,
+                "text": choice,
+                "tab_id": tab_id,
+            },
+        )
+        return {"clicked": choice, "tab_id": tab_id, "result": clicked}
+
     def send_prompt(
         self,
         prompt: str,
@@ -693,6 +771,11 @@ class ExtensionClient:
             stable_ticks = 0
             while time.monotonic() < deadline:
                 time.sleep(interval)
+                if site_key == "gemini":
+                    try:
+                        self.auto_allow_gemini_permissions(tab_id=target_tab_id)
+                    except ExtensionClientError:
+                        pass
                 if supports_query:
                     stop_q = self._try_query(stop_selector, limit=1, include_text=False, tab_id=target_tab_id)
                     streaming = bool(stop_q and int(stop_q.get("count", 0)) > 0)
