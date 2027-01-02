@@ -58,6 +58,13 @@ class TabUrlsTests(unittest.TestCase):
         # Scheme must be preserved for generic URLs (HTTP vs HTTPS are distinct)
         self.assertFalse(urls_match("http://" + "example.com/app", f"{_EXAMPLE}/app"))
         self.assertTrue(urls_match("http://" + "example.com/app/", "http://" + "example.com/app"))
+        # Relative order of repeated query parameters must be preserved
+        self.assertFalse(
+            urls_match(f"{_EXAMPLE}/search?sort=name&sort=date", f"{_EXAMPLE}/search?sort=date&sort=name")
+        )
+        self.assertTrue(
+            urls_match(f"{_EXAMPLE}/search?b=2&sort=name&sort=date", f"{_EXAMPLE}/search?sort=name&sort=date&b=2")
+        )
 
     def test_conversation_id_matching_across_aliases_and_prefixes(self) -> None:
         self.assertEqual(

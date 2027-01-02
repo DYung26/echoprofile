@@ -112,7 +112,7 @@ def normalize_tab_url(url: str | None) -> tuple[str, str, str, tuple[tuple[str, 
         if lower_key in _TRANSIENT_QUERY_KEYS or lower_key.startswith("utm_"):
             continue
         query_items.append((key, value))
-    query_items.sort()
+    query_items.sort(key=lambda item: item[0])
     fragment = "" if host in _AI_WEB_HOSTS else parsed.fragment
     return scheme, host, path, tuple(query_items), fragment
 
