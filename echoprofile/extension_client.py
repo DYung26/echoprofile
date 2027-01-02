@@ -527,7 +527,7 @@ class ExtensionClient:
                             + str(it.get("text") or "")
                         ).lower()
                     ),
-                    items[0] if items else None,
+                    None,
                 )
                 if chosen is not None:
                     first_line = str(chosen.get("text") or "").splitlines()[0].strip() if chosen.get("text") else ""
