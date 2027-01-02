@@ -297,7 +297,11 @@ def cmd_ext(args: argparse.Namespace) -> None:
             return
 
         if action == "new-tab":
-            result = client.call("new_tab", {"url": args.url, "active": not args.background})
+            result = client.open_or_reuse_tab(
+                args.url,
+                active=not args.background,
+                reuse_existing=not getattr(args, "force_new", False),
+            )
             _print_json(result) if as_json else print(f"{result.get('id')}  {result.get('url') or ''}")
             return
 
@@ -426,6 +430,7 @@ def cmd_ext(args: argparse.Namespace) -> None:
                 url=args.url,
                 tab_id=args.tab_id,
                 new_tab=args.new_tab,
+                force_new_tab=getattr(args, "force_new", False),
                 site=args.site,
                 composer_selectors=args.composer or None,
                 send_selectors=args.send or None,
@@ -542,9 +547,10 @@ def main() -> None:
     ext_sub.add_parser("tabs", help="List tabs in the extension-controlled browser").set_defaults(func=cmd_ext)
     ext_sub.add_parser("active-tab", help="Show the active tab").set_defaults(func=cmd_ext)
 
-    p_ext_new = ext_sub.add_parser("new-tab", help="Open a new browser tab")
+    p_ext_new = ext_sub.add_parser("new-tab", help="Open a browser tab (reusing an existing matching tab by default)")
     p_ext_new.add_argument("url", nargs="?", default="about:blank", help="URL to open")
     p_ext_new.add_argument("--background", action="store_true", help="Open tab without focusing it")
+    p_ext_new.add_argument("--force-new", action="store_true", help="Always create a new tab instead of reusing an existing matching tab")
     p_ext_new.set_defaults(func=cmd_ext)
 
     p_ext_close = ext_sub.add_parser("close-tab", help="Close a browser tab by ID")
@@ -627,7 +633,8 @@ def main() -> None:
     p_ext_prompt.add_argument("--stdin", action="store_true", help="Read prompt from stdin")
     p_ext_prompt.add_argument("--url", default=None, help="Optional project or conversation URL to open first")
     p_ext_prompt.add_argument("--tab-id", type=int, default=None)
-    p_ext_prompt.add_argument("--new-tab", action="store_true", help="Open --url in a new tab instead of navigating")
+    p_ext_prompt.add_argument("--new-tab", action="store_true", help="Open --url in a tab (reusing an existing matching tab by default) instead of navigating")
+    p_ext_prompt.add_argument("--force-new", action="store_true", help="With --new-tab, always create a new tab instead of reusing an existing matching tab")
     p_ext_prompt.add_argument("--site", choices=["chatgpt", "claude", "gemini"], default="chatgpt")
     p_ext_prompt.add_argument("--composer", action="append", default=[], help="Override composer CSS selector (repeatable)")
     p_ext_prompt.add_argument("--send", action="append", default=[], help="Override send-button CSS selector (repeatable)")

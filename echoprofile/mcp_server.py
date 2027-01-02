@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from echoprofile.config import load_config
+from echoprofile.tab_urls import find_reusable_tab, is_reusable_url
 
 LOGGER = logging.getLogger(__name__)
 
@@ -20,7 +21,7 @@ TOOLS: list[dict[str, Any]] = [
     {"name": "browser_status", "description": "Check whether the first-party EchoProfile browser extension is connected.", "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"name": "tabs_list", "description": "List tabs in the extension-controlled browser.", "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"name": "active_tab", "description": "Get the active tab in the extension-controlled browser.", "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
-    {"name": "new_tab", "description": "Create a browser tab and optionally navigate it to a URL.", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "active": {"type": "boolean", "default": True}}, "additionalProperties": False}},
+    {"name": "new_tab", "description": "Open a browser tab for a URL, reusing and focusing an existing matching tab by default unless reuse_existing is false.", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "active": {"type": "boolean", "default": True}, "reuse_existing": {"type": "boolean", "default": True}}, "additionalProperties": False}},
     {"name": "close_tab", "description": "Close a browser tab by its tab ID.", "inputSchema": {"type": "object", "properties": {"tab_id": {"type": "integer"}}, "required": ["tab_id"], "additionalProperties": False}},
     {"name": "activate_tab", "description": "Activate and focus a browser tab by its tab ID.", "inputSchema": {"type": "object", "properties": {"tab_id": {"type": "integer"}}, "required": ["tab_id"], "additionalProperties": False}},
     {"name": "navigate", "description": "Navigate a tab, or the active tab, to a URL.", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "tab_id": {"type": "integer"}}, "required": ["url"], "additionalProperties": False}},
@@ -79,6 +80,29 @@ def _tool_call(name: str, arguments: dict[str, Any]) -> list[dict[str, Any]]:
             response = client.get(f"{base_url}/extension/status")
             response.raise_for_status()
             result = response.json()
+    elif name == "new_tab":
+        url = arguments.get("url", "about:blank")
+        active = arguments.get("active", True)
+        reuse_existing = arguments.get("reuse_existing", True)
+        reused_result: dict[str, Any] | None = None
+        if reuse_existing and is_reusable_url(url):
+            tabs = _call_api("tabs.list", {})
+            if isinstance(tabs, list):
+                matched = find_reusable_tab(tabs, url)
+                if matched is not None and matched.get("id") is not None:
+                    tab_id = int(matched["id"])
+                    if active:
+                        _call_api("tabs.activate", {"tabId": tab_id})
+                    reused_result = {
+                        "id": tab_id,
+                        "url": matched.get("url") or url,
+                        "reused": True,
+                    }
+        if reused_result is not None:
+            result = reused_result
+        else:
+            created = _call_api("tabs.new", {"url": url, "active": active})
+            result = {**created, "reused": False} if isinstance(created, dict) else created
     elif name in ACTION_MAP:
         action, payload_builder = ACTION_MAP[name]
         result = _call_api(action, payload_builder(arguments))
